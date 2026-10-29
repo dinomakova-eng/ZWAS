@@ -255,12 +255,59 @@ def monthly_history_for(readings, turbine_assets):
         ("availability_pct", "Availability", "%", "mean"),
         ("data_quality_pct", "Data quality", "%", "mean"),
     )
-    metric_keys = tuple(item[0] for item in metric_definitions)
     metric_modes = {key: mode for key, _, _, mode in metric_definitions}
-    month_totals = defaultdict(lambda: {key: [] for key in metric_keys})
-    point_totals = defaultdict(lambda: {key: [] for key in metric_keys})
-    day_totals = defaultdict(lambda: {key: [] for key in metric_keys})
-    day_point_totals = defaultdict(lambda: {key: [] for key in metric_keys})
+    def empty_totals():
+        return {
+            key: [0.0, 0] if mode == "mean"
+            else [None, 0] if mode in {"min", "max"}
+            else [0.0, 0.0, 0]
+            for key, mode in metric_modes.items()
+        }
+
+    def add_reading(totals, reading):
+        for metric, mode in metric_modes.items():
+            value = reading.get(metric)
+            if value is None:
+                continue
+            state = totals[metric]
+            if mode == "mean":
+                state[0] += value
+                state[1] += 1
+            elif mode == "min":
+                state[0] = value if state[1] == 0 else min(state[0], value)
+                state[1] += 1
+            elif mode == "max":
+                state[0] = value if state[1] == 0 else max(state[0], value)
+                state[1] += 1
+            else:
+                angle = math.radians(value)
+                state[0] += math.sin(angle)
+                state[1] += math.cos(angle)
+                state[2] += 1
+
+    def merge_totals(target, source):
+        for metric, mode in metric_modes.items():
+            incoming = source[metric]
+            state = target[metric]
+            if mode == "mean":
+                state[0] += incoming[0]
+                state[1] += incoming[1]
+            elif mode == "min":
+                if incoming[1]:
+                    state[0] = incoming[0] if state[1] == 0 else min(state[0], incoming[0])
+                    state[1] += incoming[1]
+            elif mode == "max":
+                if incoming[1]:
+                    state[0] = incoming[0] if state[1] == 0 else max(state[0], incoming[0])
+                    state[1] += incoming[1]
+            else:
+                state[0] += incoming[0]
+                state[1] += incoming[1]
+                state[2] += incoming[2]
+
+    # Aggregate raw readings once at the smallest output grain. Day, month,
+    # and point summaries are then combined from these compact states.
+    day_point_totals = defaultdict(empty_totals)
     month_records = defaultdict(int)
     point_records = defaultdict(int)
     day_records = defaultdict(int)
@@ -273,42 +320,43 @@ def monthly_history_for(readings, turbine_assets):
         month_key = reading["timestamp"][:7]
         day_key = reading["timestamp"][:10]
         turbine_id = reading["turbine_id"]
-        point_key = (month_key, turbine_id)
         day_point_key = (day_key, turbine_id)
-        month_records[month_key] += 1
-        point_records[point_key] += 1
-        day_records[day_key] += 1
         day_point_records[day_point_key] += 1
-        month_points[month_key].add(turbine_id)
-        day_points[day_key].add(turbine_id)
         first, last = month_range.get(month_key, (reading["timestamp"], reading["timestamp"]))
         month_range[month_key] = (min(first, reading["timestamp"]), max(last, reading["timestamp"]))
-        for metric in metric_keys:
-            value = reading.get(metric)
-            if value is None:
-                continue
-            month_totals[month_key][metric].append(value)
-            point_totals[point_key][metric].append(value)
-            day_totals[day_key][metric].append(value)
-            day_point_totals[day_point_key][metric].append(value)
+        add_reading(day_point_totals[day_point_key], reading)
+
+    month_totals = defaultdict(empty_totals)
+    point_totals = defaultdict(empty_totals)
+    day_totals = defaultdict(empty_totals)
+    for (day_key, turbine_id), totals in day_point_totals.items():
+        month_key = day_key[:7]
+        point_key = (month_key, turbine_id)
+        records = day_point_records[(day_key, turbine_id)]
+        merge_totals(day_totals[day_key], totals)
+        merge_totals(point_totals[point_key], totals)
+        merge_totals(month_totals[month_key], totals)
+        day_records[day_key] += records
+        point_records[point_key] += records
+        month_records[month_key] += records
+        day_points[day_key].add(turbine_id)
+        month_points[month_key].add(turbine_id)
 
     names = {asset["id"]: asset["name"] for asset in turbine_assets}
 
     def averages(totals):
         result = {}
-        for metric, values in totals.items():
-            if not values:
+        for metric, state in totals.items():
+            mode = metric_modes[metric]
+            count = state[2] if mode == "circular" else state[1]
+            if not count:
                 result[metric] = None
-            elif metric_modes[metric] == "min":
-                result[metric] = round(min(values), 4)
-            elif metric_modes[metric] == "max":
-                result[metric] = round(max(values), 4)
-            elif metric_modes[metric] == "circular":
-                sine = sum(math.sin(math.radians(value)) for value in values)
-                cosine = sum(math.cos(math.radians(value)) for value in values)
-                result[metric] = round(math.degrees(math.atan2(sine, cosine)) % 360, 4)
+            elif mode in {"min", "max"}:
+                result[metric] = round(state[0], 4)
+            elif mode == "circular":
+                result[metric] = round(math.degrees(math.atan2(state[0], state[1])) % 360, 4)
             else:
-                result[metric] = round(sum(values) / len(values), 4)
+                result[metric] = round(state[0] / state[1], 4)
         return result
 
     months = []

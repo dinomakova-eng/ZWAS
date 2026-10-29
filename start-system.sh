@@ -5,12 +5,17 @@ set -Eeuo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND_DIR="$ROOT_DIR/backend"
 FRONTEND_DIR="$ROOT_DIR/frontend"
-BACKEND_HOST="${BACKEND_HOST:-0.0.0.0}"
+BACKEND_HOST="${BACKEND_HOST:-127.0.0.1}"
 BACKEND_PORT="${BACKEND_PORT:-8000}"
-FRONTEND_HOST="${FRONTEND_HOST:-0.0.0.0}"
+FRONTEND_HOST="${FRONTEND_HOST:-127.0.0.1}"
 FRONTEND_PORT="${FRONTEND_PORT:-5173}"
 BACKEND_PID=""
 FRONTEND_PID=""
+BACKEND_ENV_ARGS=()
+
+if [[ -f "$ROOT_DIR/.env" ]]; then
+  BACKEND_ENV_ARGS=(--env-file "$ROOT_DIR/.env")
+fi
 
 cleanup() {
   trap - EXIT INT TERM
@@ -78,7 +83,8 @@ printf 'Starting the backend API...\n'
   exec .venv/bin/uvicorn app.main:app \
     --reload \
     --host "$BACKEND_HOST" \
-    --port "$BACKEND_PORT"
+    --port "$BACKEND_PORT" \
+    "${BACKEND_ENV_ARGS[@]}"
 ) &
 BACKEND_PID=$!
 

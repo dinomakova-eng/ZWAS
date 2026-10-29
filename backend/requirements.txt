@@ -3,3 +3,6 @@ uvicorn[standard]==0.32.1
 PyJWT==2.10.1
 pydantic==2.10.3
 pytest==8.3.4
+cryptography==46.0.7
+pywebpush==2.0.3
+urllib3==1.26.20

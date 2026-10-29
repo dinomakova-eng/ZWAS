@@ -49,9 +49,10 @@ def _live_window():
     }
 
 
-def test_environment_summary_uses_closest_point_and_two_wind_sources():
+def test_environment_summary_uses_live_only_for_the_seven_day_forecast():
     asset = turbines()[0]
-    summary = build_environment_wind_summary(asset["lat"], asset["lon"], _live_window())
+    live_window = _live_window()
+    summary = build_environment_wind_summary(asset["lat"], asset["lon"], live_window)
 
     assert summary["closest_wind_point"]["id"] == asset["id"]
     assert summary["closest_wind_point"]["distance_km"] == 0
@@ -62,21 +63,36 @@ def test_environment_summary_uses_closest_point_and_two_wind_sources():
     assert len(summary["observed"]["live_daily"]) == 7
     assert len(summary["observed"]["mast_daily"]) == 7
     assert summary["forecast"]["live"]["days"] == 7
-    assert summary["forecast"]["mast"]["days"] == 7
+    assert summary["forecast"]["mast"] is None
     assert summary["forecast"]["blended"]["days"] == 7
     assert len(summary["forecast"]["daily"]) == 7
+    assert summary["forecast"]["daily"] == [
+        {
+            "date": row["date"],
+            "wind_speed": round(row["average"], 3),
+            "lower": round(row["minimum"], 3),
+            "upper": round(row["maximum"], 3),
+        }
+        for row in live_window["forecast_daily"]
+    ]
     assert all(
         row["lower"] <= row["wind_speed"] <= row["upper"]
         for row in summary["forecast"]["daily"]
     )
-    assert summary["method"]["live_weight_pct"] + summary["method"]["mast_weight_pct"] == 100
+    assert summary["method"]["live_weight_pct"] == 100
+    assert summary["method"]["mast_weight_pct"] == 0
+    assert summary["method"]["mast_model"] is None
 
 
-def test_environment_summary_falls_back_to_mast_forecast_without_live_data():
+def test_environment_summary_does_not_substitute_mast_forecast_without_live_data():
     asset = turbines()[0]
     summary = build_environment_wind_summary(asset["lat"], asset["lon"], {})
 
     assert summary["observed"]["live"] is None
     assert summary["forecast"]["live"] is None
-    assert summary["forecast"]["blended"] == summary["forecast"]["mast"]
+    assert summary["forecast"]["mast"] is None
+    assert summary["forecast"]["blended"] is None
+    assert summary["forecast"]["daily"] == []
+    assert summary["method"]["live_weight_pct"] == 0
+    assert summary["method"]["mast_weight_pct"] == 0
     assert summary["method"]["live_available"] is False

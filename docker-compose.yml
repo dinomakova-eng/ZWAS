@@ -5,18 +5,28 @@ services:
       POSTGRES_DB: zetdc_wind
       POSTGRES_USER: zetdc
       POSTGRES_PASSWORD: zetdc_dev
-    ports: ["5432:5432"]
+    ports: ["127.0.0.1:5432:5432"]
     volumes: ["postgres_data:/var/lib/postgresql/data"]
   backend:
     build: ./backend
     environment:
       DATABASE_URL: postgresql://zetdc:zetdc_dev@database:5432/zetdc_wind
       JWT_SECRET: change-this-before-production
-    ports: ["8000:8000"]
+      GMAIL_SMTP_USER: ${GMAIL_SMTP_USER:-}
+      GMAIL_SMTP_APP_PASSWORD: ${GMAIL_SMTP_APP_PASSWORD:-}
+      ALERT_LIVE_SEND_ENABLED: ${ALERT_LIVE_SEND_ENABLED:-false}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-mailto:admin@localhost}
+      TEXTBEE_API_KEY: ${TEXTBEE_API_KEY:-}
+      TEXTBEE_BASE_URL: ${TEXTBEE_BASE_URL:-https://api.textbee.dev/api/v1}
+      TEXTBEE_DEVICE_ID: ${TEXTBEE_DEVICE_ID:-}
+      TEXTBEE_SIM_SUBSCRIPTION_ID: ${TEXTBEE_SIM_SUBSCRIPTION_ID:-}
+    ports: ["127.0.0.1:8000:8000"]
     depends_on: [database]
   frontend:
     build: ./frontend
-    ports: ["5173:5173"]
+    ports: ["127.0.0.1:5173:5173"]
     depends_on: [backend]
 volumes:
   postgres_data:

@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
+from functools import lru_cache
 from math import cos, pi, sin, sqrt
+
+
+@lru_cache(maxsize=4096)
+def _day_of_year(value: date) -> int:
+    """Return a calendar-day index without repeatedly building time tuples."""
+    return value.toordinal() - date(value.year, 1, 1).toordinal() + 1
 
 def _daily_metric(readings: list[dict], metric: str) -> list[tuple[date, float]]:
     grouped = defaultdict(list)
     for reading in readings:
         value = reading.get(metric)
         if value is not None:
-            grouped[datetime.fromisoformat(reading["timestamp"]).date()].append(float(value))
+            grouped[date.fromisoformat(reading["timestamp"][:10])].append(float(value))
     return [(day, sum(values) / len(values)) for day, values in sorted(grouped.items())]
 
 
@@ -23,7 +30,7 @@ def _daily_metric_stddev(readings: list[dict], metric: str) -> list[tuple[date, 
         if value is None:
             continue
         interval_stddev = reading.get(f"{metric}_stddev")
-        grouped[datetime.fromisoformat(reading["timestamp"]).date()].append(
+        grouped[date.fromisoformat(reading["timestamp"][:10])].append(
             (float(value), float(interval_stddev) if interval_stddev is not None else 0.0)
         )
     result = []
@@ -58,10 +65,10 @@ def _baseline_values(daily: list[tuple[date, float]], targets: list[date]) -> li
     last_observation = daily[-1][0] if daily else targets[0]
     predictions = []
     for index, target in enumerate(targets):
-        target_day = target.timetuple().tm_yday
+        target_day = _day_of_year(target)
         seasonal_values = []
         for observed_on, value in daily:
-            observed_day = observed_on.timetuple().tm_yday
+            observed_day = _day_of_year(observed_on)
             distance = min(abs(target_day - observed_day), 366 - abs(target_day - observed_day))
             if distance <= 35:
                 seasonal_values.append((value, 1.0 / (1.0 + distance)))
@@ -119,9 +126,9 @@ def _regression_features(position: int, scale: int, forecast_date: date, values:
         cos(weekday_angle),
         sin(annual_angle),
         cos(annual_angle),
-        values[-1],
-        _mean(values[-7:]),
-        _mean(values[-30:]),
+        values[position - 1],
+        _mean(values[max(0, position - 7):position]),
+        _mean(values[max(0, position - 30):position]),
     ]
 
 
@@ -131,7 +138,7 @@ def _fit_regression(daily: list[tuple[date, float]]) -> dict | None:
     values = [value for _, value in daily]
     scale = max(len(daily) - 1, 1)
     features = [
-        _regression_features(index, scale, forecast_date, values[:index])
+        _regression_features(index, scale, forecast_date, values)
         for index, (forecast_date, _) in enumerate(daily)
         if index >= 7
     ]
@@ -273,7 +280,7 @@ def build_forecast(turbines: list[dict], readings_by_turbine: dict[int, list[dic
             "data": [],
             "by_turbine": {str(turbine["id"]): [] for turbine in turbines},
         }
-    latest = max(datetime.fromisoformat(rows[-1]["timestamp"]).date() for rows in dated_rows)
+    latest = max(date.fromisoformat(rows[-1]["timestamp"][:10]) for rows in dated_rows)
     start = date.today()
     by_turbine = {}
     maes = []

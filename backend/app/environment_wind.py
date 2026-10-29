@@ -6,7 +6,6 @@ from collections import defaultdict
 from math import asin, cos, radians, sin, sqrt
 
 from .data import READINGS_BY_TURBINE, gis_assignment, turbines
-from .forecasting import build_forecast
 from .open_meteo import point_wind_window
 
 
@@ -65,58 +64,17 @@ def _forecast_stats(rows: list[dict]) -> dict | None:
     }
 
 
-def _blend_forecasts(
-    live_daily: list[dict],
-    mast_daily: list[dict],
-    live_observed: dict | None,
-    mast_observed: dict | None,
-    distance_km: float,
-) -> tuple[list[dict], float, float]:
-    if not live_daily:
-        return [
-            {
-                "date": row["date"],
-                "wind_speed": row["wind_speed"],
-                "lower": row["lower"],
-                "upper": row["upper"],
-            }
-            for row in mast_daily
-        ], 0.0, 1.0
-
-    # The numerical weather model is most useful for a seven-day horizon.
-    # Nearby mast history contributes local calibration, with less influence as
-    # the selected location moves farther from the measurement point.
-    mast_weight = max(0.10, 0.25 - min(distance_km, 250.0) / 250.0 * 0.15)
-    live_weight = 1.0 - mast_weight
-    calibration = 1.0
-    if live_observed and mast_observed and float(live_observed.get("average") or 0) > 0:
-        ratio = float(mast_observed["average"]) / float(live_observed["average"])
-        bounded_ratio = max(0.85, min(1.15, ratio))
-        distance_strength = max(0.15, 1.0 - min(distance_km, 300.0) / 300.0)
-        calibration += (bounded_ratio - 1.0) * distance_strength
-
-    mast_by_date = {row["date"]: row for row in mast_daily}
-    blended = []
-    for index, live in enumerate(live_daily):
-        mast = mast_by_date.get(live["date"])
-        if mast is None and index < len(mast_daily):
-            mast = mast_daily[index]
-        calibrated_mean = float(live["average"]) * calibration
-        calibrated_minimum = float(live["minimum"]) * calibration
-        calibrated_maximum = float(live["maximum"]) * calibration
-        if mast:
-            mean = live_weight * calibrated_mean + mast_weight * float(mast["wind_speed"])
-            lower = live_weight * calibrated_minimum + mast_weight * float(mast["lower"])
-            upper = live_weight * calibrated_maximum + mast_weight * float(mast["upper"])
-        else:
-            mean, lower, upper = calibrated_mean, calibrated_minimum, calibrated_maximum
-        blended.append({
-            "date": live["date"],
-            "wind_speed": round(max(0.0, mean), 3),
-            "lower": round(max(0.0, min(lower, mean)), 3),
-            "upper": round(max(mean, upper), 3),
-        })
-    return blended, live_weight, mast_weight
+def _live_forecast_rows(live_daily: list[dict]) -> list[dict]:
+    """Normalize the Open-Meteo point forecast without mast adjustment."""
+    return [
+        {
+            "date": row["date"],
+            "wind_speed": round(max(0.0, float(row["average"])), 3),
+            "lower": round(max(0.0, float(row["minimum"])), 3),
+            "upper": round(max(0.0, float(row["maximum"])), 3),
+        }
+        for row in live_daily
+    ]
 
 
 def build_environment_wind_summary(latitude: float, longitude: float, live_window: dict | None = None) -> dict:
@@ -129,33 +87,19 @@ def build_environment_wind_summary(latitude: float, longitude: float, live_windo
     latest_dates = sorted({row["timestamp"][:10] for row in all_mast_rows})[-7:]
     mast_rows = [row for row in all_mast_rows if row["timestamp"][:10] in latest_dates]
     mast_observed = _observed_stats(mast_rows)
-    mast_prediction = build_forecast(
-        [nearest],
-        {nearest["id"]: READINGS_BY_TURBINE[nearest["id"]]},
-        7,
-    )
-    mast_daily = mast_prediction["by_turbine"].get(str(nearest["id"]), [])
-    mast_forecast = _forecast_stats(mast_daily)
 
     live_error = None
     if live_window is None:
         try:
             live_window = point_wind_window(latitude, longitude)
-        except Exception as error:  # Preserve mast analysis when the live provider is unavailable.
+        except Exception as error:  # Preserve observed mast context when the live provider is unavailable.
             live_window = {}
             live_error = str(error)
     live_observed = live_window.get("observed")
     live_forecast = live_window.get("forecast")
     live_daily = live_window.get("forecast_daily") or []
-
-    blended_daily, live_weight, mast_weight = _blend_forecasts(
-        live_daily,
-        mast_daily,
-        live_observed,
-        mast_observed,
-        distance_km,
-    )
-    blended_forecast = _forecast_stats(blended_daily)
+    forecast_daily = _live_forecast_rows(live_daily)
+    point_forecast = _forecast_stats(forecast_daily)
 
     return {
         "point": {
@@ -181,16 +125,16 @@ def build_environment_wind_summary(latitude: float, longitude: float, live_windo
         },
         "forecast": {
             "live": live_forecast,
-            "mast": mast_forecast,
-            "blended": blended_forecast,
-            "daily": blended_daily,
+            "mast": None,
+            "blended": point_forecast,
+            "daily": forecast_daily,
         },
         "method": {
-            "label": "Open-Meteo best-match forecast with nearest-mast calibration",
-            "live_weight_pct": round(live_weight * 100),
-            "mast_weight_pct": round(mast_weight * 100),
-            "mast_model": mast_prediction["models_by_turbine"].get(str(nearest["id"]), {}).get("selected_model"),
-            "mast_model_mae": mast_prediction["backtest_mae"],
+            "label": "Open-Meteo best-match live point forecast; no Wind Mast input",
+            "live_weight_pct": 100 if live_daily else 0,
+            "mast_weight_pct": 0,
+            "mast_model": None,
+            "mast_model_mae": None,
             "live_available": bool(live_daily),
             "live_error": live_error,
         },

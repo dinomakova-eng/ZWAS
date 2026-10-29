@@ -8,27 +8,36 @@ from urllib.request import Request, urlopen
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+from threading import Lock
+from typing import Optional
 import jwt
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from .identity import authenticate_ec_number
 from .data import turbines, recent_readings, daily_summaries, daily_summaries_for, latest_reported_month, monthly_history, monthly_history_for, DATA_SOURCE, READINGS_BY_TURBINE
 from .environment_wind import build_environment_wind_summary
 from .forecasting import build_live_informed_forecast
 from .metrics import calculate_metrics
+from .notifications import alert_service, alert_store
 from .open_meteo import collect_open_meteo, cached_open_meteo, current_month_period, live_forecast_days, live_readings, live_stations, summarize_province_period
 from .osm import reverse_osm_location
+from .solar_resource import solar_resource_at
 
 app = FastAPI(title="Wind Resource Assessment System API")
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(GZipMiddleware, minimum_size=1_000, compresslevel=5)
 security = HTTPBearer()
 SECRET = os.getenv("JWT_SECRET", "development-secret-change-me")
 saved_reports = []
 live_refresh_lock = asyncio.Lock()
 last_forced_live_refresh: datetime | None = None
 LIVE_REFRESH_COOLDOWN = timedelta(seconds=30)
+ALERT_TEST_SEND_COOLDOWN = timedelta(seconds=15)
+alert_test_send_lock = Lock()
+last_alert_test_send: dict[str, datetime] = {}
 admin_users = [
     {"ec_number": "ze9160517", "name": "Farai Makova", "email": "farai.makova@zetdc.co.zw", "phone": "+263 77 200 0182", "department": "Renewables Operations", "position": "System Administrator", "company": "ZESA", "role": "System Administrator", "status": "Active", "last_login": "Today, 08:31", "created_date": "2025-01-12"},
     {"ec_number": "EC-01477", "name": "Rudo Ncube", "email": "rudo.ncube@zetdc.co.zw", "phone": "+263 77 200 1477", "department": "Asset Performance", "position": "Data Analyst", "company": "ZESA", "role": "Data Analyst", "status": "Active", "last_login": "Yesterday, 16:12", "created_date": "2025-06-24"},
@@ -160,6 +169,38 @@ class AdminUser(BaseModel):
     position: str = ""
     company: str = "ZESA"
     role: str = "Guest"
+class AlertRecipient(BaseModel):
+    name: str
+    email: str = ""
+    phone: str = ""
+    email_enabled: bool = False
+    sms_enabled: bool = False
+    active: bool = True
+class AlertWorkgroup(BaseModel):
+    name: str
+    recipient_ids: list[str] = Field(default_factory=list)
+class BrowserPushSubscription(BaseModel):
+    endpoint: str
+    keys: dict[str, str]
+class PushRegistration(BaseModel):
+    name: str
+    subscription: BrowserPushSubscription
+class PushRegistrationUpdate(BaseModel):
+    name: Optional[str] = None
+    active: Optional[bool] = None
+class AlertSimulation(BaseModel):
+    turbine_id: int
+    reason: str
+    occurred_at: Optional[str] = None
+    channels: list[str] = Field(default_factory=lambda: ["email", "push", "sms"])
+    audience: str = "all"
+    audience_id: Optional[str] = None
+class AlertTestSend(AlertSimulation):
+    confirm_delivery: bool = False
+class AssetStatusUpdate(BaseModel):
+    status: str
+    reason: str = ""
+    occurred_at: Optional[str] = None
 
 def user(token: HTTPAuthorizationCredentials = Depends(security)):
     try: return jwt.decode(token.credentials, SECRET, algorithms=["HS256"])
@@ -180,7 +221,10 @@ def login(payload: Login):
     return {"token": jwt.encode(claims, SECRET, algorithm="HS256"), "user": {"ec_number": identity.ec_number, "name": identity.name, "role": identity.role}}
 @app.get("/turbines")
 def list_turbines(source: str = "zetdc", current=Depends(user)):
-    return live_stations(turbines()) if source == "live" else turbines()
+    assets = live_stations(turbines()) if source == "live" else turbines()
+    for asset in assets:
+        asset["status"] = alert_store.asset_state(asset["id"]) or asset.get("status", "operational")
+    return assets
 @app.get("/live-wind")
 def live_wind(include_readings: bool = False, current=Depends(user)):
     payload = cached_open_meteo(turbines())
@@ -324,6 +368,15 @@ def environment_wind_resource(lat: float, lon: float, current=Depends(user)):
     except (OSError, KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError) as error:
         raise HTTPException(502, "IRENA wind resource value is temporarily unavailable") from error
 
+@app.get("/environment/solar-resource")
+def environment_solar_resource(lat: float, lon: float, current=Depends(user)):
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        raise HTTPException(400, "Coordinates must be valid WGS84 latitude and longitude values")
+    resource = solar_resource_at(lat, lon)
+    if resource is None:
+        raise HTTPException(404, "Solar resource data is not available at this location")
+    return resource
+
 @app.get("/environment/location")
 def environment_location(lat: float, lon: float, current=Depends(user)):
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
@@ -357,3 +410,151 @@ def create_user(payload: AdminUser, current=Depends(admin)):
     item = {**payload.model_dump(), "status": "Active", "last_login": "Never", "created_date": datetime.now(timezone.utc).date().isoformat()}
     admin_users.append(item)
     return item
+
+def _admin_asset(turbine_id: int) -> dict:
+    asset = next((item for item in turbines() if item["id"] == turbine_id), None)
+    if not asset:
+        raise HTTPException(404, "Wind asset not found")
+    asset["status"] = alert_store.asset_state(turbine_id) or asset.get("status", "operational")
+    return asset
+
+@app.get("/admin/alert-recipients")
+def alert_recipients(current=Depends(admin)):
+    return alert_store.recipients()
+
+@app.post("/admin/alert-recipients", status_code=201)
+def create_alert_recipient(payload: AlertRecipient, current=Depends(admin)):
+    try:
+        return alert_store.create_recipient(payload.model_dump())
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+
+@app.put("/admin/alert-recipients/{recipient_id}")
+def update_alert_recipient(recipient_id: str, payload: AlertRecipient, current=Depends(admin)):
+    try:
+        return alert_store.update_recipient(recipient_id, payload.model_dump())
+    except KeyError as error:
+        raise HTTPException(404, "Alert recipient not found") from error
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+
+@app.delete("/admin/alert-recipients/{recipient_id}", status_code=204)
+def delete_alert_recipient(recipient_id: str, current=Depends(admin)):
+    try:
+        alert_store.delete_recipient(recipient_id)
+    except KeyError as error:
+        raise HTTPException(404, "Alert recipient not found") from error
+
+@app.get("/admin/alert-workgroups")
+def alert_workgroups(current=Depends(admin)):
+    return alert_store.workgroups()
+
+@app.post("/admin/alert-workgroups", status_code=201)
+def create_alert_workgroup(payload: AlertWorkgroup, current=Depends(admin)):
+    try:
+        return alert_store.create_workgroup(payload.model_dump())
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+
+@app.delete("/admin/alert-workgroups/{workgroup_id}", status_code=204)
+def delete_alert_workgroup(workgroup_id: str, current=Depends(admin)):
+    try:
+        alert_store.delete_workgroup(workgroup_id)
+    except KeyError as error:
+        raise HTTPException(404, "Alert workgroup not found") from error
+
+@app.get("/admin/push-subscriptions")
+def push_subscriptions(current=Depends(admin)):
+    return alert_store.push_subscriptions()
+
+@app.post("/admin/push-subscriptions", status_code=201)
+def create_push_subscription(payload: PushRegistration, current=Depends(admin)):
+    try:
+        return alert_store.create_push_subscription(payload.name, payload.subscription.model_dump())
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+
+@app.put("/admin/push-subscriptions/{subscription_id}")
+def update_push_subscription(subscription_id: str, payload: PushRegistrationUpdate, current=Depends(admin)):
+    try:
+        return alert_store.update_push_subscription(
+            subscription_id,
+            name=payload.name,
+            active=payload.active,
+        )
+    except KeyError as error:
+        raise HTTPException(404, "Push device not found") from error
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+
+@app.delete("/admin/push-subscriptions/{subscription_id}", status_code=204)
+def delete_push_subscription(subscription_id: str, current=Depends(admin)):
+    try:
+        alert_store.delete_push_subscription(subscription_id)
+    except KeyError as error:
+        raise HTTPException(404, "Push device not found") from error
+
+@app.get("/admin/alerts/status")
+def alert_provider_status(current=Depends(admin)):
+    return alert_service.provider_status()
+
+@app.get("/admin/alerts/deliveries")
+def alert_deliveries(limit: int = 30, current=Depends(admin)):
+    return alert_store.deliveries(limit)
+
+@app.post("/admin/alerts/simulate")
+def simulate_alert(payload: AlertSimulation, current=Depends(admin)):
+    asset = _admin_asset(payload.turbine_id)
+    try:
+        return alert_service.notify_offline(
+            asset,
+            payload.reason,
+            payload.occurred_at,
+            simulate=True,
+            channels=payload.channels,
+            audience=payload.audience,
+            audience_id=payload.audience_id,
+        )
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+
+@app.post("/admin/alerts/test-send")
+def send_test_alert(payload: AlertTestSend, current=Depends(admin)):
+    """Send a confirmed live provider test without opening a callback listener."""
+    if not alert_service.provider_status()["live_send_enabled"]:
+        raise HTTPException(503, "Live test delivery is disabled; set ALERT_LIVE_SEND_ENABLED=true")
+    if not payload.confirm_delivery:
+        raise HTTPException(400, "Confirm live delivery before sending the test alert")
+    asset = _admin_asset(payload.turbine_id)
+    actor = str(current.get("sub", "administrator"))
+    now = datetime.now(timezone.utc)
+    with alert_test_send_lock:
+        previous = last_alert_test_send.get(actor)
+        if previous and now - previous < ALERT_TEST_SEND_COOLDOWN:
+            retry_after = int((ALERT_TEST_SEND_COOLDOWN - (now - previous)).total_seconds()) + 1
+            raise HTTPException(429, f"Wait {retry_after} seconds before sending another test alert")
+        last_alert_test_send[actor] = now
+    try:
+        return alert_service.notify_offline(
+            asset,
+            payload.reason,
+            payload.occurred_at,
+            simulate=False,
+            channels=payload.channels,
+            audience=payload.audience,
+            audience_id=payload.audience_id,
+        )
+    except ValueError as error:
+        with alert_test_send_lock:
+            if last_alert_test_send.get(actor) == now:
+                last_alert_test_send.pop(actor, None)
+        raise HTTPException(422, str(error)) from error
+
+@app.patch("/admin/wind-assets/{turbine_id}/status")
+def update_wind_asset_status(turbine_id: int, payload: AssetStatusUpdate, current=Depends(admin)):
+    """Record an operational transition; a new offline state sends one alert per channel."""
+    asset = _admin_asset(turbine_id)
+    try:
+        return alert_service.transition_asset(asset, payload.status, payload.reason, payload.occurred_at)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error

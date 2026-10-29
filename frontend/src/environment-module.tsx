@@ -44,6 +44,22 @@ type LiveWindResponse = {
   stations?: Turbine[];
 };
 
+type SolarResourceResponse = {
+  latitude: number;
+  longitude: number;
+  region?: string;
+  district?: string;
+  ghi_kwh_m2_day: number;
+  dni_kwh_m2_day: number;
+  pvout_kwh_kwp_day: number;
+  period: string;
+  source: string;
+  provider: string;
+  source_last_modified: string;
+  downloaded_at: string;
+  resolution_degrees: number;
+};
+
 type OsmLocation = {
   name?: string;
   display_name?: string;
@@ -125,10 +141,11 @@ type NearbyAsset = {
   longitude: number;
 };
 
-type LayerKey = 'annualWind' | 'liveWind' | 'mastWind' | 'regions' | 'overhead' | 'cables' | 'stations' | 'transformers';
+type LayerKey = 'annualWind' | 'solarRadiance' | 'liveWind' | 'mastWind' | 'regions' | 'overhead' | 'cables' | 'stations' | 'transformers';
 
 const layerLabels: Array<{ key: LayerKey; label: string; className: string }> = [
   { key: 'annualWind', label: 'IRENA annual wind · 100 m', className: 'wind' },
+  { key: 'solarRadiance', label: 'Solar radiance · GHI', className: 'solar' },
   { key: 'liveWind', label: 'Live wind conditions · 10 m', className: 'live-wind' },
   { key: 'mastWind', label: 'Wind Masts', className: 'mast-wind' },
   { key: 'regions', label: 'ZETDC regional boundaries', className: 'regions' },
@@ -140,6 +157,7 @@ const layerLabels: Array<{ key: LayerKey; label: string; className: string }> = 
 
 const initialLayerVisibility: Record<LayerKey, boolean> = {
   annualWind: true,
+  solarRadiance: false,
   liveWind: true,
   mastWind: true,
   regions: true,
@@ -215,8 +233,8 @@ const windAnalysisPopup = (
   const nearest = summary?.closest_wind_point;
   const method = summary?.method;
   const methodLabel = method?.live_available
-    ? `${method.live_weight_pct}% live model · ${method.mast_weight_pct}% mast calibration`
-    : 'Mast forecast fallback · live model unavailable';
+    ? '100% live Open-Meteo point forecast · no Wind Mast input'
+    : 'Live Open-Meteo forecast unavailable · no Wind Mast substitution';
   return `<div class="environment-wind-popup">
     <header><small>DAILY WIND DETAIL</small><strong>${safeText(title)}</strong><span>${point.lat.toFixed(5)}, ${point.lng.toFixed(5)}</span></header>
     <div class="environment-point-context">
@@ -226,9 +244,31 @@ const windAnalysisPopup = (
       <span><small>Nearest substation</small><b>${safeText(gridContext.nearestSubstation?.name || 'Not available')}</b>${gridContext.nearestSubstation ? `<em>${distanceLabel(gridContext.nearestSubstation.distance)}</em>` : ''}</span>
       <span><small>Nearest transformer</small><b>${safeText(gridContext.nearestTransformer?.name || 'Not available')}</b>${gridContext.nearestTransformer ? `<em>${distanceLabel(gridContext.nearestTransformer.distance)}</em>` : ''}</span>
     </div>
-    ${summary ? `<div class="environment-wind-daily-layout"><section><div class="environment-wind-section-title"><b>Previous 7 source days</b><span>daily avg · min–max m/s</span></div><div class="environment-observed-table"><div class="environment-observed-row heading"><b>Day</b><span>Live 10 m</span><span>Wind Masts</span></div>${observedDailyRows(summary)}</div></section><section><div class="environment-wind-section-title"><b>Next 7 days</b><span>best estimate · m/s</span></div><div class="environment-forecast-table"><div class="environment-forecast-row heading"><b>Date</b><span>Avg</span><span>Min</span><span>Max</span></div>${forecastDailyRows(summary)}</div></section></div><footer>${safeText(methodLabel)}</footer>` : pending ? '<div class="environment-wind-loading"><i></i><span>Preparing observed and forecast wind…</span></div>' : '<div class="environment-wind-loading unavailable"><span>Seven-day wind analysis is temporarily unavailable.</span></div>'}
+    ${summary ? `<div class="environment-wind-daily-layout"><section><div class="environment-wind-section-title"><b>Previous 7 source days</b><span>daily avg · min–max m/s</span></div><div class="environment-observed-table"><div class="environment-observed-row heading"><b>Day</b><span>Live 10 m</span><span>Wind Masts</span></div>${observedDailyRows(summary)}</div></section><section><div class="environment-wind-section-title"><b>Next 7 days</b><span>live forecast · m/s</span></div><div class="environment-forecast-table"><div class="environment-forecast-row heading"><b>Date</b><span>Avg</span><span>Min</span><span>Max</span></div>${forecastDailyRows(summary)}</div></section></div><footer>${safeText(methodLabel)}</footer>` : pending ? '<div class="environment-wind-loading"><i></i><span>Preparing observed and forecast wind…</span></div>' : '<div class="environment-wind-loading unavailable"><span>Seven-day wind analysis is temporarily unavailable.</span></div>'}
   </div>`;
 };
+
+const solarAnalysisPopup = (
+  title: string,
+  point: L.LatLng,
+  resource: SolarResourceResponse | null,
+  pending = true,
+) => `<div class="environment-wind-popup environment-solar-popup">
+  <header><small>SOLAR RADIANCE DETAIL</small><strong>${safeText(title)}</strong><span>${point.lat.toFixed(5)}, ${point.lng.toFixed(5)}</span></header>
+  ${resource ? `<div class="environment-solar-context">
+    <span><small>Location</small><b>${safeText(title)}</b></span>
+    <span><small>Coordinates</small><b>${point.lat.toFixed(5)}, ${point.lng.toFixed(5)}</b></span>
+    <span><small>ZESA region</small><b>${safeText(resource.region || 'Not available')}</b></span>
+    <span><small>ZESA district</small><b>${safeText(resource.district || 'Not available')}</b></span>
+  </div>
+  <div class="environment-solar-metrics">
+    <article><small>GHI</small><strong>${resource.ghi_kwh_m2_day.toFixed(3)}</strong><span>kWh/m²/day</span><p>Global horizontal irradiation</p></article>
+    <article><small>DNI</small><strong>${resource.dni_kwh_m2_day.toFixed(3)}</strong><span>kWh/m²/day</span><p>Direct normal irradiation</p></article>
+    <article><small>PVOUT</small><strong>${resource.pvout_kwh_kwp_day.toFixed(3)}</strong><span>kWh/kWp/day</span><p>Photovoltaic power potential</p></article>
+  </div>
+  <footer>${safeText(resource.source)} · ${safeText(resource.period)} · local copy downloaded ${safeText(resource.downloaded_at)}</footer>`
+    : pending ? '<div class="environment-wind-loading"><i></i><span>Reading GHI, DNI and PVOUT for this location…</span></div>' : '<div class="environment-wind-loading unavailable"><span>Solar resource values are unavailable at this location.</span></div>'}
+</div>`;
 
 const routeDistance = (point: L.LatLng, feature: any) => {
   const lines = feature.geometry?.type === 'MultiLineString' ? feature.geometry.coordinates : [feature.geometry?.coordinates || []];
@@ -265,6 +305,7 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
   const windLayerRef = useRef<L.TileLayer.WMS | null>(null);
   const mapLayersRef = useRef<Partial<Record<LayerKey, L.Layer>>>({});
   const queryMarkerRef = useRef<L.CircleMarker | null>(null);
+  const solarVisibleRef = useRef(false);
   const [summary, setSummary] = useState<MapSummary>(emptySummary);
   const [opacity, setOpacity] = useState(68);
   const [layerVisibility, setLayerVisibility] = useState(initialLayerVisibility);
@@ -273,8 +314,8 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
   const [selection, setSelection] = useState<Selection>({
     label: 'MAP INSPECTOR',
     title: 'Explore Zimbabwe',
-    note: 'Select a live wind halo, Wind Mast, grid asset, or any location on the map.',
-    rows: [['Wind data', 'Live conditions, Wind Masts and IRENA annual mean'], ['Map interaction', 'Pan, zoom and inspect']],
+    note: 'Select a live wind halo, Wind Mast, grid asset, or any location on the map. Turn on solar radiance to inspect GHI, DNI and PVOUT.',
+    rows: [['Default map', 'Wind resource and grid intelligence'], ['Solar filter', 'Available on demand'], ['Map interaction', 'Pan, zoom and inspect']],
   });
 
   useEffect(() => {
@@ -302,7 +343,7 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
       const popup = analysisPopupRef.current;
       if (!popup) return;
       analysisPoint = point;
-      popup.innerHTML = `<button type="button" class="environment-analysis-close" aria-label="Close wind analysis">×</button>${content}`;
+      popup.innerHTML = `<button type="button" class="environment-analysis-close" aria-label="Close map analysis">×</button>${content}`;
       popup.hidden = false;
       popup.querySelector<HTMLButtonElement>('.environment-analysis-close')?.addEventListener('click', closeAnalysisPopup, { once: true });
       requestAnimationFrame(positionAnalysisPopup);
@@ -322,6 +363,8 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
     leafletMapRef.current = map;
     map.createPane('windResource');
     map.getPane('windResource')!.style.zIndex = '240';
+    map.createPane('solarResource');
+    map.getPane('solarResource')!.style.zIndex = '250';
     map.createPane('regionalBoundaries');
     map.getPane('regionalBoundaries')!.style.zIndex = '360';
     map.createPane('gridRoutes');
@@ -349,6 +392,12 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
       attribution: 'IRENA Global Atlas · Vortex wind resource',
     }).addTo(map);
     windLayerRef.current = windResource;
+    const solarRadiance = L.imageOverlay(
+      '/gis/zimbabwe-solar-ghi.png',
+      [[-23, 25], [-15, 34]],
+      { pane: 'solarResource', opacity: .74, interactive: false, attribution: 'Global Solar Atlas 2.0 · World Bank / ESMAP / Solargis' },
+    );
+    mapLayersRef.current = { annualWind: windResource, solarRadiance };
     L.control.scale({ imperial: false, position: 'bottomright' }).addTo(map);
     focusZimbabwe(map);
     requestAnimationFrame(() => map.invalidateSize());
@@ -502,6 +551,7 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
 
         mapLayersRef.current = {
           annualWind: windResource,
+          solarRadiance,
           liveWind: liveWindLayer,
           mastWind: mastWindLayer,
           regions: regionLayer,
@@ -529,7 +579,67 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
           return result;
         };
 
+        const inspectSolarPoint = async (point: L.LatLng) => {
+          const inspectionId = ++inspectionSequence;
+          const coordinateKey = `${point.lat.toFixed(4)},${point.lng.toFixed(4)}`;
+          queryMarkerRef.current?.remove();
+          queryMarkerRef.current = L.circleMarker(point, {
+            pane: 'windSites', radius: 9, color: '#ffffff', weight: 3, fillColor: '#f59e0b', fillOpacity: .96,
+          }).addTo(map).bindTooltip('Selected solar resource point', { permanent: false, direction: 'top' });
+
+          showAnalysisPopup(point, solarAnalysisPopup(coordinateKey, point, null));
+          setSelection({
+            label: 'POINT SOLAR ANALYSIS',
+            title: coordinateKey,
+            note: 'Retrieving the location name and Global Solar Atlas resource values…',
+            rows: [['Coordinates', `${point.lat.toFixed(5)}, ${point.lng.toFixed(5)}`]],
+            latitude: point.lat,
+            longitude: point.lng,
+          });
+
+          const [solarResult, locationResult] = await Promise.allSettled([
+            json<SolarResourceResponse>(`/api/environment/solar-resource?lat=${point.lat.toFixed(5)}&lon=${point.lng.toFixed(5)}`),
+            json<OsmLocation>(`/api/environment/location?lat=${point.lat.toFixed(5)}&lon=${point.lng.toFixed(5)}`),
+          ]);
+          if (disposed || inspectionId !== inspectionSequence) return;
+
+          const resource = solarResult.status === 'fulfilled' ? solarResult.value : null;
+          const location = locationResult.status === 'fulfilled' ? locationResult.value : null;
+          const locationTitle = location?.name || (resource?.district ? `${resource.district} District` : coordinateKey);
+          if (analysisPoint?.equals(point)) showAnalysisPopup(point, solarAnalysisPopup(locationTitle, point, resource, false));
+
+          setSelection({
+            label: 'POINT SOLAR ANALYSIS',
+            title: locationTitle,
+            note: resource
+              ? 'Long-term average daily solar resource from the latest Zimbabwe country dataset currently published by the Global Solar Atlas.'
+              : 'Solar resource values are unavailable at this location. Select a point inside Zimbabwe.',
+            rows: resource ? [
+              ['Location name', locationTitle],
+              ['Coordinates', `${resource.latitude.toFixed(5)}, ${resource.longitude.toFixed(5)}`],
+              ['GHI', `${resource.ghi_kwh_m2_day.toFixed(3)} kWh/m²/day`],
+              ['DNI', `${resource.dni_kwh_m2_day.toFixed(3)} kWh/m²/day`],
+              ['PVOUT', `${resource.pvout_kwh_kwp_day.toFixed(3)} kWh/kWp/day`],
+              ['ZESA region', resource.region || 'Not available'],
+              ['ZESA district', resource.district || 'Not available'],
+              ['Dataset', `${resource.source} · ${resource.period}`],
+              ['Source file updated', resource.source_last_modified.slice(0, 10)],
+              ['Local copy downloaded', resource.downloaded_at],
+            ] : [
+              ['Location name', locationTitle],
+              ['Coordinates', `${point.lat.toFixed(5)}, ${point.lng.toFixed(5)}`],
+              ['Solar resource', 'Not available'],
+            ],
+            latitude: point.lat,
+            longitude: point.lng,
+          });
+        };
+
         inspectPoint = async point => {
+          if (solarVisibleRef.current) {
+            await inspectSolarPoint(point);
+            return;
+          }
           const inspectionId = ++inspectionSequence;
           await gridLoadPromise?.catch(() => undefined);
           if (disposed || inspectionId !== inspectionSequence) return;
@@ -570,7 +680,7 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
           setSelection({
             label: 'POINT WIND ANALYSIS',
             title: coordinateKey,
-            note: 'Retrieving the seven-day live, mast and forecast comparison…',
+            note: 'Retrieving the seven-day live point forecast and source history…',
             rows: infrastructureRows,
             latitude: point.lat,
             longitude: point.lng,
@@ -598,11 +708,11 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
           const windRows: Array<[string, string]> = windSummary ? [
             ['Live · previous 7 days', windWindowLabel(windSummary.observed.live)],
             ['Wind Masts · latest 7 days', windWindowLabel(windSummary.observed.mast)],
-            ['Best estimate · next 7 days', windWindowLabel(windSummary.forecast.blended)],
-            ['Forecast blend', windSummary.method.live_available ? `${windSummary.method.live_weight_pct}% live model · ${windSummary.method.mast_weight_pct}% mast calibration` : 'Mast model fallback'],
+            ['Live Open-Meteo · next 7 days', windWindowLabel(windSummary.forecast.live)],
+            ['Forecast source', windSummary.method.live_available ? '100% live Open-Meteo · no Wind Mast input' : 'Live forecast unavailable · no mast substitution'],
           ] : [['Seven-day wind analysis', 'Temporarily unavailable']];
           const note = windSummary
-            ? `Seven-day wind context for this location, calibrated with ${windSummary.closest_wind_point.name}.${resource ? ' IRENA annual screening is included below.' : ''}`
+            ? `Seven-day live forecast for this location from Open-Meteo. ${windSummary.closest_wind_point.name} is shown only as historical observation context.${resource ? ' IRENA annual screening is included below.' : ''}`
             : `The seven-day wind comparison could not be retrieved.${resource ? ' IRENA annual screening remains available.' : ''}`;
           setSelection({
             label: 'POINT WIND ANALYSIS',
@@ -677,6 +787,7 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
       windLayerRef.current = null;
       mapLayersRef.current = {};
       queryMarkerRef.current = null;
+      solarVisibleRef.current = false;
       leafletMapRef.current = null;
       map.remove();
     };
@@ -688,6 +799,7 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
   };
 
   const setLayer = (key: LayerKey, visible: boolean) => {
+    if (key === 'solarRadiance') solarVisibleRef.current = visible;
     const map = leafletMapRef.current;
     const layer = mapLayersRef.current[key];
     if (map && layer) {
@@ -698,6 +810,7 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
   };
 
   const setAllLayers = (visible: boolean) => {
+    solarVisibleRef.current = visible;
     layerLabels.forEach(item => {
       const map = leafletMapRef.current;
       const layer = mapLayersRef.current[item.key];
@@ -725,8 +838,8 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
 
   return <main className="content environment-host">
     <div className="environment-heading">
-      <div><p className="eyebrow">WIND RESOURCE &amp; GRID INTELLIGENCE</p><h1>Zimbabwe Wind Map</h1><p>Live wind conditions and Wind Mast observations combined with annual resource and grid infrastructure.</p></div>
-      <a href="https://globalatlas.irena.org/" target="_blank" rel="noreferrer">Open IRENA Global Atlas ↗</a>
+      <div><p className="eyebrow">WIND, SOLAR &amp; GRID INTELLIGENCE</p><h1>Zimbabwe Wind Map</h1><p>Wind remains the default view. Turn on solar radiance to inspect GHI, DNI and PVOUT at any Zimbabwe location.</p></div>
+      <div className="environment-source-links"><a href="https://globalatlas.irena.org/" target="_blank" rel="noreferrer">IRENA Wind Atlas ↗</a><a href="https://globalsolaratlas.info/download/zimbabwe" target="_blank" rel="noreferrer">Global Solar Atlas ↗</a></div>
     </div>
 
     <section className="environment-kpis" aria-label="Wind Map layer totals">
@@ -740,7 +853,7 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
     <section className="environment-workspace">
       <div className="environment-map-panel">
         <header>
-          <div><p className="eyebrow">INTERACTIVE NATIONAL VIEW</p><h2>Wind resource and grid connection context</h2></div>
+          <div><p className="eyebrow">INTERACTIVE NATIONAL VIEW</p><h2>Wind resource, optional solar radiance and grid connection context</h2></div>
           <div className="environment-map-actions">
             <button type="button" onClick={() => leafletMapRef.current && focusZimbabwe(leafletMapRef.current)}>Reset Zimbabwe view</button>
           </div>
@@ -749,7 +862,7 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
       </div>
 
       <aside className="environment-inspector">
-        <section className="environment-filters" aria-label="Wind Map filters">
+        <section className="environment-filters" aria-label="Wind and solar map filters">
           <div className="environment-filter-heading"><div><p className="eyebrow">MAP FILTERS</p><h2>Visible layers</h2></div><div><button type="button" onClick={() => setAllLayers(true)}>All</button><button type="button" onClick={() => setAllLayers(false)}>None</button></div></div>
           <label className="environment-opacity"><span>Annual wind opacity</span><input type="range" min="20" max="90" value={opacity} onChange={event => changeOpacity(Number(event.target.value))}/><b>{opacity}%</b></label>
           <div className="environment-layer-list">{layerLabels.map(item => <label key={item.key}><input type="checkbox" checked={layerVisibility[item.key]} onChange={event => setLayer(item.key, event.target.checked)}/><i className={`symbol ${item.className}`}/><span>{item.label}</span></label>)}</div>
@@ -769,6 +882,7 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
           <p>IRENA Global Atlas · 100 m above ground</p>
           <div className="wind-gradient" aria-hidden="true"/>
           <div className="wind-gradient-labels"><span>0</span><span>3.75</span><span>7.5</span><span>11.25</span><span>15 m/s</span></div>
+          {layerVisibility.solarRadiance && <div className="environment-solar-legend"><h3>Solar radiance · GHI</h3><p>Global Solar Atlas 2.0 · long-term average daily totals</p><div className="solar-gradient" aria-hidden="true"/><div className="wind-gradient-labels"><span>4.0</span><span>4.75</span><span>5.5</span><span>6.25</span><span>7.0 kWh/m²/day</span></div></div>}
           <h3 className="live-wind-legend-title">Live wind speed</h3>
           <p>Open-Meteo hourly conditions · 10 m above ground</p>
           <div className="live-wind-bands"><span><i className="low"/>0–4</span><span><i className="moderate"/>4–6</span><span><i className="good"/>6–7.5</span><span><i className="strong"/>7.5+ m/s</span></div>
@@ -776,6 +890,7 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
 
         <div className="environment-symbols">
           <h3>Map symbols</h3>
+          <span><i className="symbol solar"/>Solar GHI radiance (when enabled)</span>
           <span><i className="symbol live-wind"/>Live wind conditions (colour = speed)</span>
           <span><i className="symbol turbine"/>Wind Masts</span>
           <span><i className="symbol station"/>Substation / station</span>
@@ -788,8 +903,8 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
       </aside>
     </section>
 
-    <div ref={analysisPopupRef} className="environment-analysis-overlay" role="dialog" aria-live="polite" aria-label="Selected point wind analysis" hidden/>
+    <div ref={analysisPopupRef} className="environment-analysis-overlay" role="dialog" aria-live="polite" aria-label="Selected point map analysis" hidden/>
 
-    <p className="environment-source-note"><b>Wind sources:</b> live 10 m hourly conditions from Open-Meteo, measured observations from Wind Masts, and the Vortex annual average at 100 m from the IRENA Global Atlas. Live/modelled and mast heights differ, so compare them as context rather than like-for-like measurements.</p>
+    <p className="environment-source-note"><b>Sources:</b> wind uses Open-Meteo, measured Wind Masts and the IRENA/Vortex annual average at 100 m. Solar uses the latest Zimbabwe country raster currently published by Global Solar Atlas 2.0 (World Bank / ESMAP / Solargis): long-term daily GHI, DNI and PVOUT averages. Turn solar off to return point clicks to the default wind analysis.</p>
   </main>;
 }

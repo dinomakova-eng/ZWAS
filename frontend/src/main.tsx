@@ -388,7 +388,7 @@ const workspaceDataByPath: Record<string, string[]> = {
     '/reports/compare': ['/turbines', '/analytics/daily?days=90', '/analytics/daily?days=90&source=live'],
     '/predictions': ['/predictions?days=180', '/turbines', '/predictions?days=180&source=live', '/turbines?source=live'],
     '/history': ['/history', '/history?source=live'],
-    '/admin': ['/metrics', '/turbines', '/admin/users', '/predictions?days=30'],
+    '/admin': ['/metrics', '/turbines', '/admin/users', '/predictions?days=180', '/admin/alert-recipients', '/admin/alert-workgroups', '/admin/push-subscriptions', '/admin/alerts/status', '/admin/alerts/deliveries?limit=20'],
 };
 
 const workspaceResourcesByPath: Record<string, string[]> = {
@@ -397,13 +397,22 @@ const workspaceResourcesByPath: Record<string, string[]> = {
     '/reports/analytics': ['/gis/zetdc-regions.geojson'],
 };
 
-const prefetchWorkspaceRoute = (path: string, token: string, includeLargeResources = false) => {
+type PrefetchMode = 'all' | 'primary' | 'secondary';
+const isSecondaryEndpoint = (endpoint: string) => endpoint === '/live-wind' || endpoint.includes('source=live');
+
+const prefetchWorkspaceRoute = (path: string, token: string, includeLargeResources = false, mode: PrefetchMode = 'all') => {
     void workspaceModuleByPath[path]?.().catch(() => undefined);
-    workspaceDataByPath[path]?.forEach(endpoint => { void getApiData(endpoint, token).catch(() => undefined); });
-    workspaceResourcesByPath[path]?.forEach(resource => { void getJsonResource(resource).catch(() => undefined); });
+    workspaceDataByPath[path]?.filter(endpoint => mode === 'all' || (mode === 'secondary') === isSecondaryEndpoint(endpoint)).forEach(endpoint => {
+        void getApiData(endpoint, token, endpoint.startsWith('/admin/') ? 60_000 : undefined).catch(() => undefined);
+    });
+    if (mode !== 'secondary') workspaceResourcesByPath[path]?.forEach(resource => { void getJsonResource(resource).catch(() => undefined); });
     if (includeLargeResources && path === '/environment') {
         void getJsonResource('/gis/zesa-grid-infrastructure.geojson').catch(() => undefined);
     }
+};
+
+const prefetchWorkspaceModule = (path: string) => {
+    void workspaceModuleByPath[path]?.().catch(() => undefined);
 };
 
 function Layout({ user, token, onLogout }: {
@@ -449,28 +458,29 @@ function Layout({ user, token, onLogout }: {
         return () => window.cancelAnimationFrame(frame);
     }, [location.pathname, liveRevision]);
     useEffect(() => {
-        if (liveRefreshState === 'refreshing') return;
-        const paths = ['/environment', '/reports', '/predictions', '/history', '/reports/analytics', '/reports/compare'];
-        if (user.role === 'admin') paths.push('/admin');
+        const paths = ['/reports', '/predictions', '/reports/analytics', '/reports/compare', ...(user.role === 'admin' ? ['/admin'] : [])];
         const timers: number[] = [];
-        const requestIdle = (window as any).requestIdleCallback as ((callback: () => void, options?: {timeout: number}) => number) | undefined;
+        const requestIdle = (window as any).requestIdleCallback as
+            ((callback: () => void, options?: {timeout: number}) => number) | undefined;
         const cancelIdle = (window as any).cancelIdleCallback as ((handle: number) => void) | undefined;
-        const warmRoutes = () => paths.forEach((path, index) => {
-            timers.push(window.setTimeout(() => prefetchWorkspaceRoute(path, token), index * 450));
+        const warmModules = () => paths.forEach((path, index) => {
+            timers.push(window.setTimeout(() => prefetchWorkspaceModule(path), index * 350));
         });
+        // Route data can be expensive (History and Predictions in particular).
+        // Keep startup responsive and fetch it only for the active or intended route.
         const idleHandle = requestIdle
-            ? requestIdle(warmRoutes, {timeout: 2500})
-            : window.setTimeout(warmRoutes, 800);
+            ? requestIdle(warmModules, {timeout: 3000})
+            : window.setTimeout(warmModules, 1200);
         return () => {
             if (requestIdle && cancelIdle) cancelIdle(idleHandle);
             else window.clearTimeout(idleHandle);
             timers.forEach(timer => window.clearTimeout(timer));
         };
-    }, [liveRefreshState, token, user.role]);
+    }, [user.role]);
     const warmNavigation = (path: string) => ({
-        onMouseEnter: () => prefetchWorkspaceRoute(path, token, true),
-        onFocus: () => prefetchWorkspaceRoute(path, token, true),
-        onPointerDown: () => prefetchWorkspaceRoute(path, token, true),
+        onMouseEnter: () => prefetchWorkspaceRoute(path, token),
+        onFocus: () => prefetchWorkspaceRoute(path, token),
+        onPointerDown: () => prefetchWorkspaceRoute(path, token),
     });
     const shouldMountWorkspace = (path: string) => location.pathname === path || visitedWorkspaces.has(path);
     const workspaceVisibility = (path: string): React.CSSProperties => ({display: location.pathname === path ? 'contents' : 'none'});
@@ -480,20 +490,21 @@ function Layout({ user, token, onLogout }: {
     return <div className="shell"><aside><div className="logo"><AnimatedTurbineMark/><b>Wind Resource</b><small>ASSESSMENT SYSTEM</small></div><nav>
     <NavLink to="/" {...warmNavigation('/')}><LayoutDashboard /> Overview</NavLink><NavLink to="/environment" {...warmNavigation('/environment')}><MapPin /> Wind Map</NavLink><NavLink to="/reports" {...warmNavigation('/reports')}><BarChart3 /> Reports</NavLink><NavLink to="/predictions" {...warmNavigation('/predictions')}><Sparkles /> Predictions</NavLink><NavLink to="/history" {...warmNavigation('/history')}><HistoryIcon /> History</NavLink>{user.role === 'admin' && <NavLink to="/admin" {...warmNavigation('/admin')}><Settings /> Administration</NavLink>}
   </nav><div className="sidebar-foot"><div className="user-avatar">{user.name.split(' ').map(x => x[0]).join('')}</div><div><strong>{user.name}</strong><small>{user.role} · {user.ec_number}</small></div><button aria-label="Sign out" title="Sign out" onClick={onLogout}><LogOut size={18}/></button></div></aside><section className={`workspace${compactPageHeader ? ' compact-page-header' : ''}`}><header><div><p className="eyebrow">NATIONAL RENEWABLES OPERATIONS</p><h2>Wind Resource Assessment System</h2></div><div className={`live ${liveRefreshState}`}><i /> {liveStatus} <span>8 WIND POINTS</span></div></header>
-    {shouldMountWorkspace('/') && <div style={workspaceVisibility('/')}><Dashboard key={liveRevision} token={token}/></div>}
-    {shouldMountWorkspace('/environment') && <div style={workspaceVisibility('/environment')}><EnvironmentModule key={liveRevision} token={token}/></div>}
+    {shouldMountWorkspace('/') && <div style={workspaceVisibility('/')}><Dashboard token={token} liveRevision={liveRevision}/></div>}
+    {shouldMountWorkspace('/environment') && <div style={workspaceVisibility('/environment')}><EnvironmentModule token={token}/></div>}
     {shouldMountWorkspace('/reports') && <div style={workspaceVisibility('/reports')}><ReportsWorkspace /></div>}
     {shouldMountWorkspace('/reports/analytics') && <div style={workspaceVisibility('/reports/analytics')}><Analytics /></div>}
     {shouldMountWorkspace('/reports/compare') && <div style={workspaceVisibility('/reports/compare')}><Compare /></div>}
     {shouldMountWorkspace('/predictions') && <div style={workspaceVisibility('/predictions')}><PredictionsWorkspace /></div>}
-    {shouldMountWorkspace('/history') && <div style={workspaceVisibility('/history')}><HistoryWorkspace key={liveRevision} token={token} liveRevision={liveRevision}/></div>}
-    {user.role === 'admin' && shouldMountWorkspace('/admin') && <div style={workspaceVisibility('/admin')}><Admin key={liveRevision} token={token}/></div>}
+    {shouldMountWorkspace('/history') && <div style={workspaceVisibility('/history')}><HistoryWorkspace token={token} liveRevision={liveRevision}/></div>}
+    {user.role === 'admin' && shouldMountWorkspace('/admin') && <div style={workspaceVisibility('/admin')}><Admin token={token}/></div>}
     <Routes>
     <Route path="/" element={null}/><Route path="/environment" element={null}/><Route path="/summary/:focus" element={<SummaryDetail token={token} liveRevision={liveRevision}/>}/><Route path="/turbines/:id" element={<TurbineDetail token={token}/>}/><Route path="/reports" element={null}/><Route path="/reports/analytics" element={null}/><Route path="/reports/compare" element={null}/><Route path="/predictions" element={null}/><Route path="/history" element={null}/><Route path="/admin" element={user.role === 'admin' ? null : <Navigate to="/"/>}/>
   </Routes></section></div>;
 }
-function Dashboard({ token }: {
+function Dashboard({ token, liveRevision }: {
     token: string;
+    liveRevision: number;
 }) {
     const [data, setData] = useState<any>();
     const [selected, setSelected] = useState<any>();
@@ -508,7 +519,7 @@ function Dashboard({ token }: {
                 .catch(() => undefined);
         }, 60 * 60 * 1000);
         return () => { active = false; window.clearInterval(refresh); };
-    }, [token]);
+    }, [token, liveRevision]);
 
     useEffect(() => {
         if (!data) return;

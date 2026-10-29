@@ -1,21 +1,64 @@
 import './admin-console.css';
 import './admin-drilldown.css';
-import {getApiData} from './data-client';
+import {getApiData, invalidateApiData} from './data-client';
 import {navigateApp} from './navigation';
 
 const API = '/api';
+const ADMIN_DATA_CACHE_MS = 60_000;
 const fmt = (value: number, digits = 2) => new Intl.NumberFormat('en-US', {maximumFractionDigits: digits}).format(value);
+const safe = (value: unknown) => String(value ?? '').replace(/[&<>"']/g, character => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[character]!));
+const localInputTime = () => new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+const applicationServerKey = (value: string) => {
+  const padded = `${value}${'='.repeat((4 - value.length % 4) % 4)}`.replace(/-/g, '+').replace(/_/g, '/');
+  return Uint8Array.from(atob(padded), character => character.charCodeAt(0));
+};
 
 type AdminUser = {ec_number: string; name: string; email: string; phone: string; department: string; position: string; company: string; role: string; status: string; last_login: string};
 type Point = {id: number; name: string; source_folder: string; source_id: string; province: string; region: string; district: string; locality: string; status: string; reading_count: number; source_file_count: number; first_reading_at: string; last_reading_at: string; average_wind_speed: number; latest_temperature: number; shared_logger_folders: string[]};
+type AlertRecipient = {id: string; name: string; email: string; phone: string; email_enabled: boolean; sms_enabled: boolean; active: boolean; created_at: string; updated_at: string};
+type AlertWorkgroup = {id: string; name: string; recipient_ids: string[]; created_at: string; updated_at: string};
+type PushDevice = {id: string; name: string; service: string; active: boolean; created_at: string; updated_at: string};
+type Delivery = {id: string; recipient_name: string; channel: 'email' | 'push' | 'sms'; destination: string; status: string; created_at: string; error: string; asset_name?: string; reason?: string; outage_at?: string};
+type AlertStatus = {email: {provider: string; configured: boolean}; push: {provider: string; configured: boolean; public_key: string; subscribers: number; encryption: string}; sms: {provider: string; configured: boolean; gateway: string; device_selected: boolean}; timezone: string; live_send_enabled: boolean; transport: {direction: string; minimum_tls: string; certificate_validation: boolean; inbound_callback: boolean}};
+type AlertResult = {event_id: string; mode: 'simulation' | 'live'; display_time: string; subject: string; email_preview: string; push_preview: string; sms_preview: string; deliveries: Delivery[]; summary: {total: number; simulated: number; sent: number; failed: number}};
+
 const modules = [
   ['dashboard', 'Dashboard', '◫'], ['points', 'Wind points', '◉'], ['data', 'Source data', '▥'],
-  ['forecast', 'Forecast model', '✦'], ['users', 'Users', '♙'],
+  ['forecast', 'Forecast model', '✦'], ['alerts', 'Outage alerts', '◒'], ['users', 'Users', '♙'],
 ] as const;
 
-const status = (value: string) => `<span class="admin-pill ${value.toLowerCase()}">${value}</span>`;
+const status = (value: string) => `<span class="admin-pill ${safe(value.toLowerCase())}">${safe(value)}</span>`;
+const outageReasons = [
+  'Damaged poles',
+  'Guy wire failure',
+  'Foundation instability',
+  'Lightning strike damage',
+  'Anemometer or sensor failure',
+  'Power or communications failure',
+];
 
-const userModal = () => `<section class="admin-modal-backdrop"><form class="admin-modal" data-user-form><div class="admin-panel-heading"><div><p class="eyebrow">IDENTITY AND ACCESS</p><h2>Create user</h2></div><button type="button" class="admin-close">×</button></div><div class="admin-form-grid"><label>Full name<input name="name" required></label><label>Employee number<input name="ec_number" required></label><label>Email<input name="email" type="email" required></label><label>Phone<input name="phone"></label><label>Department<input name="department"></label><label>Position<input name="position"></label><label>Company<input name="company" value="ZESA"></label><label>Role<select name="role"><option>Guest</option><option>Data Analyst</option><option>System Administrator</option></select></label></div><div class="admin-save-row"><span>The new account is created in the active backend session.</span><button>Create user</button></div></form></section>`;
+const reasonFields = () => `<label class="admin-form-wide">Reason for downtime<select name="reason_choice" required><option value="">Select a reason</option>${outageReasons.map(reason => `<option value="${safe(reason)}">${safe(reason)}</option>`).join('')}<option value="other">Other</option></select></label><label class="admin-form-wide admin-other-reason" data-other-reason hidden>Enter another reason<textarea name="reason_other" rows="3" maxlength="500" placeholder="Describe the cause of the outage"></textarea></label>`;
+
+const audienceFields = (recipients: AlertRecipient[], workgroups: AlertWorkgroup[]) => {
+  const activeRecipients = recipients.filter(item => item.active);
+  return `<label class="admin-form-wide">Send alert to<select name="audience" required><option value="all">All active recipients and subscribed browsers</option><option value="recipient" ${activeRecipients.length ? '' : 'disabled'}>One recipient</option><option value="workgroup" ${workgroups.length ? '' : 'disabled'}>A workgroup</option></select></label><label class="admin-form-wide admin-audience-detail" data-audience-detail="recipient" hidden>Select recipient<select name="recipient_id"><option value="">Choose a recipient</option>${activeRecipients.map(item => `<option value="${safe(item.id)}">${safe(item.name)}</option>`).join('')}</select></label><label class="admin-form-wide admin-audience-detail" data-audience-detail="workgroup" hidden>Select workgroup<select name="workgroup_id"><option value="">Choose a workgroup</option>${workgroups.map(item => `<option value="${safe(item.id)}">${safe(item.name)} (${item.recipient_ids.length})</option>`).join('')}</select></label><p class="admin-audience-hint admin-form-wide">Individual and workgroup delivery uses the recipients’ email and SMS routes. Browser push is available when sending to all.</p>`;
+};
+
+const userModal = () => `<section class="admin-modal-backdrop"><form class="admin-modal" data-user-form><div class="admin-panel-heading"><div><p class="eyebrow">IDENTITY AND ACCESS</p><h2>Create user</h2></div><button type="button" class="admin-close" aria-label="Close">×</button></div><div class="admin-form-grid"><label>Full name<input name="name" required></label><label>Employee number<input name="ec_number" required></label><label>Email<input name="email" type="email" required></label><label>Phone<input name="phone"></label><label>Department<input name="department"></label><label>Position<input name="position"></label><label>Company<input name="company" value="ZESA"></label><label>Role<select name="role"><option>Guest</option><option>Data Analyst</option><option>System Administrator</option></select></label></div><p class="admin-form-error" data-form-error></p><div class="admin-save-row"><span>The new account is created in the active backend session.</span><button>Create user</button></div></form></section>`;
+
+const recipientModal = () => `<section class="admin-modal-backdrop"><form class="admin-modal admin-recipient-modal" data-recipient-form><div class="admin-panel-heading"><div><p class="eyebrow">ALERT RECIPIENT</p><h2>Onboard email or SMS contact</h2></div><button type="button" class="admin-close" aria-label="Close">×</button></div><div class="admin-modal-scroll"><p class="admin-modal-copy">Register a Gmail address, a Zimbabwean mobile number for TextBee, or both. Browser notifications are enabled separately on each device.</p><div class="admin-form-grid"><label>Recipient name<input name="name" autocomplete="name" required></label><label>Gmail address<input name="email" type="email" placeholder="name@gmail.com"></label><label>Zimbabwe mobile number<input name="phone" type="tel" placeholder="+263 77 200 0182"></label><div class="admin-channel-box"><label><input name="email_enabled" type="checkbox"> Email alerts</label><label><input name="sms_enabled" type="checkbox" checked> TextBee SMS alerts</label></div></div><p class="admin-form-hint">Enable at least one channel and provide its matching address or number.</p><p class="admin-form-error" data-form-error></p></div><div class="admin-save-row"><span>New contacts are active immediately.</span><div class="admin-save-actions"><button type="button" class="admin-cancel-action" data-action="close-modal">Close</button><button type="submit">Save &amp; close</button></div></div></form></section>`;
+
+const workgroupModal = (recipients: AlertRecipient[]) => `<section class="admin-modal-backdrop"><form class="admin-modal" data-workgroup-form><div class="admin-panel-heading"><div><p class="eyebrow">ALERT WORKGROUP</p><h2>Create recipient workgroup</h2></div><button type="button" class="admin-close" aria-label="Close">×</button></div><p class="admin-modal-copy">Name the workgroup and choose the people who should receive its outage alerts.</p><div class="admin-form-grid"><label class="admin-form-wide">Workgroup name<input name="name" maxlength="120" placeholder="For example: Northern region response" required></label><fieldset class="admin-member-picker admin-form-wide"><legend>Add recipients</legend>${recipients.length ? recipients.map(item => `<label class="admin-member-option"><input type="checkbox" name="recipient_ids" value="${safe(item.id)}"><span><b>${safe(item.name)}</b><small>${item.active ? [item.email_enabled ? 'Email' : '', item.sms_enabled ? 'SMS' : ''].filter(Boolean).join(' · ') : 'Paused'}</small></span></label>`).join('') : '<p>Add an alert contact before creating a workgroup.</p>'}</fieldset></div><p class="admin-form-error" data-form-error></p><div class="admin-save-row"><span>Workgroups can be selected when previewing or sending an alert.</span><div class="admin-save-actions"><button type="button" class="admin-cancel-action" data-action="close-modal">Close</button><button type="submit" ${recipients.length ? '' : 'disabled'}>Save workgroup</button></div></div></form></section>`;
+
+const simulationModal = (points: Point[], recipients: AlertRecipient[], workgroups: AlertWorkgroup[]) => `<section class="admin-modal-backdrop"><form class="admin-modal admin-simulation-modal" data-simulation-form><div class="admin-panel-heading"><div><p class="eyebrow">SAFE DELIVERY TEST</p><h2>Simulate an outage alert</h2></div><button type="button" class="admin-close" aria-label="Close">×</button></div><div class="admin-dry-run"><b>Dry run only</b><span>No email, push notification, or SMS will leave the system.</span></div><div class="admin-form-grid"><label>Wind asset<select name="turbine_id" required>${points.map(point => `<option value="${point.id}">${safe(point.name)}</option>`).join('')}</select></label><label>Outage date and time<input name="occurred_at" type="datetime-local" value="${localInputTime()}" required></label>${reasonFields()}${audienceFields(recipients, workgroups)}<div class="admin-channel-box admin-form-wide"><label><input name="email" type="checkbox" checked> Preview email</label><label><input name="push" type="checkbox" checked data-push-available="true"> Preview Web Push</label><label><input name="sms" type="checkbox" checked> Preview TextBee SMS</label></div></div><p class="admin-form-error" data-form-error></p><div class="admin-save-row"><span>The test is added to the delivery audit below.</span><button>Run simulation</button></div></form></section>`;
+
+const testSendModal = (points: Point[], recipients: AlertRecipient[], workgroups: AlertWorkgroup[], emailReady: boolean, pushReady: boolean, smsReady: boolean) => `<section class="admin-modal-backdrop"><form class="admin-modal admin-simulation-modal" data-test-send-form><div class="admin-panel-heading"><div><p class="eyebrow">LIVE PROVIDER TEST</p><h2>Send an actual multi-channel test</h2></div><button type="button" class="admin-close" aria-label="Close">×</button></div><div class="admin-live-send-warning"><b>This sends real messages</b><span>Gmail contacts email recipients, encrypted Web Push contacts subscribed browsers, and TextBee sends SMS through the paired Android phone and its SIM.</span></div><div class="admin-form-grid"><label>Wind asset<select name="turbine_id" required>${points.map(point => `<option value="${point.id}">${safe(point.name)}</option>`).join('')}</select></label><label>Outage date and time<input name="occurred_at" type="datetime-local" value="${localInputTime()}" required></label>${reasonFields()}${audienceFields(recipients, workgroups)}<div class="admin-channel-box admin-form-wide"><label><input name="email" type="checkbox" ${emailReady ? 'checked' : 'disabled'}> Send email${emailReady ? '' : ' (not configured)'}</label><label><input name="push" type="checkbox" ${pushReady ? 'checked' : 'disabled'} data-push-available="${pushReady}"> Send Web Push${pushReady ? '' : ' (not configured)'}</label><label><input name="sms" type="checkbox" ${smsReady ? 'checked' : 'disabled'}> Send TextBee SMS${smsReady ? '' : ' (not configured)'}</label></div><label class="admin-confirm-send admin-form-wide"><input name="confirm_delivery" type="checkbox" required><span>I confirm that actual messages should be sent to the selected audience using the enabled routes.</span></label></div><p class="admin-form-error" data-form-error></p><div class="admin-save-row"><span>Protected by administrator access and a 15-second send cooldown.</span><button class="admin-danger-action">Send actual test</button></div></form></section>`;
+
+const alertResultModal = (result: AlertResult) => {
+  const live = result.mode === 'live';
+  const heading = live ? `${result.summary.sent} sent · ${result.summary.failed} failed` : `${result.summary.simulated} delivery preview${result.summary.simulated === 1 ? '' : 's'} generated`;
+  return `<section class="admin-modal-backdrop"><section class="admin-modal admin-result-modal"><div class="admin-panel-heading"><div><p class="eyebrow">${live ? 'TEST DELIVERY COMPLETE' : 'SIMULATION COMPLETE'}</p><h2>${heading}</h2></div><button type="button" class="admin-close" aria-label="Close">×</button></div><p class="admin-result-time">${safe(result.display_time)} · Event ${safe(result.event_id.slice(0, 8))}</p><div class="admin-preview-grid"><article><small>Email content</small><b>${safe(result.subject)}</b><pre>${safe(result.email_preview)}</pre></article><article><small>Web Push content</small><b>${safe(result.subject)}</b><pre>${safe(result.push_preview)}</pre></article><article><small>TextBee SMS content</small><pre>${safe(result.sms_preview)}</pre></article></div><div class="admin-result-deliveries">${result.deliveries.length ? result.deliveries.map(item => `<span>${status(item.status)} ${safe(item.recipient_name)} · ${safe(item.channel.toUpperCase())} · ${safe(item.destination)}${item.error ? ` · ${safe(item.error)}` : ''}</span>`).join('') : '<span>No active contacts or subscribed browsers matched the selected channels.</span>'}</div><div class="admin-save-row"><span>${live ? 'Connections used certificate-validated outbound delivery; no callback listener was opened.' : 'No provider was contacted.'}</span><button type="button" data-action="close-result">Done</button></div></section></section>`;
+};
 
 const enhance = async () => {
   if (window.location.pathname !== '/admin') return;
@@ -25,49 +68,365 @@ const enhance = async () => {
   host.dataset.loading = 'true';
   try {
     const headers = {Authorization: `Bearer ${auth.t}`};
-    const [metrics, sourcePoints, initialUsers, forecast] = await Promise.all([
+    const [metrics, sourcePoints, initialUsers, forecast, initialRecipients, initialWorkgroups, initialPushDevices, initialAlertStatus, initialDeliveries] = await Promise.all([
       getApiData<any>('/metrics', auth.t),
       getApiData<Point[]>('/turbines', auth.t),
       getApiData<AdminUser[]>('/admin/users', auth.t),
-      getApiData<any>('/predictions?days=30', auth.t),
+      getApiData<any>('/predictions?days=180', auth.t),
+      getApiData<AlertRecipient[]>('/admin/alert-recipients', auth.t, ADMIN_DATA_CACHE_MS),
+      getApiData<AlertWorkgroup[]>('/admin/alert-workgroups', auth.t, ADMIN_DATA_CACHE_MS),
+      getApiData<PushDevice[]>('/admin/push-subscriptions', auth.t, ADMIN_DATA_CACHE_MS),
+      getApiData<AlertStatus>('/admin/alerts/status', auth.t, ADMIN_DATA_CACHE_MS),
+      getApiData<Delivery[]>('/admin/alerts/deliveries?limit=20', auth.t, ADMIN_DATA_CACHE_MS),
     ]);
     if (window.location.pathname !== '/admin') return;
     const points: Point[] = sourcePoints;
     let users: AdminUser[] = initialUsers;
+    let recipients: AlertRecipient[] = initialRecipients;
+    let workgroups: AlertWorkgroup[] = initialWorkgroups;
+    let pushDevices: PushDevice[] = initialPushDevices;
+    let deliveries: Delivery[] = initialDeliveries;
     let active = 'dashboard';
     let dark = false;
     let collapsed = false;
 
+    const apiRequest = async <T>(path: string, method: string, payload?: unknown): Promise<T> => {
+      const response = await fetch(`${API}${path}`, {
+        method,
+        headers: {...headers, ...(payload === undefined ? {} : {'Content-Type': 'application/json'})},
+        body: payload === undefined ? undefined : JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(body.detail || `Request failed with status ${response.status}`);
+      }
+      const result = response.status === 204 ? undefined as T : await response.json() as T;
+      if (method !== 'GET') {
+        if (path.startsWith('/admin/alert-recipients')) {
+          invalidateApiData('/admin/alert-recipients', auth.t);
+          invalidateApiData('/admin/alert-workgroups', auth.t);
+        } else if (path.startsWith('/admin/alert-workgroups')) {
+          invalidateApiData('/admin/alert-workgroups', auth.t);
+        } else if (path.startsWith('/admin/push-subscriptions')) {
+          invalidateApiData('/admin/push-subscriptions', auth.t);
+          invalidateApiData('/admin/alerts/status', auth.t);
+        } else if (path.startsWith('/admin/alerts/')) {
+          invalidateApiData('/admin/alerts/deliveries?limit=20', auth.t);
+        }
+      }
+      return result;
+    };
+
+    const showFormError = (form: HTMLElement, error: unknown) => {
+      const target = form.querySelector<HTMLElement>('[data-form-error]');
+      if (target) {
+        target.textContent = error instanceof Error ? error.message : 'The request could not be completed';
+        target.scrollIntoView({ block: 'nearest' });
+      }
+    };
+
     const dashboard = () => {
       const fleet = metrics.fleet;
-      return `<section class="admin-content-heading admin-dashboard-heading"><div><p class="eyebrow">MEASURED-DATA ADMINISTRATION</p><h1>Administration dashboard</h1><p>Current source, forecast, and access status for the eight imported wind points.</p></div></section><section class="admin-kpi-grid"><article><small>Reporting points</small><strong>${fleet.reporting_points} / ${points.length}</strong><span>${fleet.records.toLocaleString()} latest-day records</span></article><article><small>Measured wind</small><strong>${fleet.average_wind_speed} m/s</strong><span>${fleet.min_wind_speed}–${fleet.max_wind_speed} m/s</span></article><article><small>Data quality</small><strong>${fleet.data_quality_pct}%</strong><span>logger sample completeness</span></article></section><section class="admin-dashboard-grid"><article class="admin-fleet-card"><div class="admin-panel-heading"><div><p class="eyebrow">SOURCE PORTFOLIO</p><h2>Wind measurement network</h2></div><button data-module="points">View points</button></div><dl><div><dt>Archive</dt><dd>${metrics.source.archive}</dd></div><div><dt>CSV files</dt><dd>${metrics.source.csv_file_count}</dd></div><div><dt>Total normalized records</dt><dd>${points.reduce((total, point) => total + point.reading_count, 0).toLocaleString()}</dd></div><div><dt>Latest observation</dt><dd>${fleet.last_reading_at.slice(0, 10)}</dd></div><div><dt>Average temperature</dt><dd>${fleet.average_temperature_c} °C</dd></div><div><dt>Average humidity</dt><dd>${fleet.average_humidity_pct}%</dd></div></dl></article><article class="admin-ai-card"><div class="admin-panel-heading"><div><p class="eyebrow">FORECAST STATUS</p><h2>Measured baseline</h2></div><button data-module="forecast">Model details</button></div><div class="admin-ai-metrics"><div><strong>1</strong><span>data-driven model</span></div><div><strong>${forecast.backtest_mae}</strong><span>backtest MAE m/s</span></div><div><strong>${forecast.training.daily_site_records}</strong><span>daily site records</span></div><div><strong>${forecast.training.wind_points}</strong><span>wind points trained</span></div></div><p>${forecast.model_version} · observations through ${forecast.training.latest_observation}.</p></article></section>`;
+      const emailRoutes = recipients.filter(item => item.active && item.email_enabled).length;
+      const smsRoutes = recipients.filter(item => item.active && item.sms_enabled).length;
+      const browserRoutes = pushDevices.filter(item => item.active).length;
+      return `<section class="admin-content-heading admin-dashboard-heading"><div><p class="eyebrow">MEASURED-DATA ADMINISTRATION</p><h1>Administration dashboard</h1><p>Current source, forecast, notification, and access status for the eight imported wind points.</p></div></section><section class="admin-kpi-grid"><article><small>Reporting points</small><strong>${fleet.reporting_points} / ${points.length}</strong><span>${fleet.records.toLocaleString()} latest-day records</span></article><article><small>Measured wind</small><strong>${fleet.average_wind_speed} m/s</strong><span>${fleet.min_wind_speed}–${fleet.max_wind_speed} m/s</span></article><article><small>Alert routes</small><strong>${emailRoutes + smsRoutes + browserRoutes}</strong><span>active email, SMS, and browser routes</span></article></section><section class="admin-dashboard-grid"><article class="admin-fleet-card"><div class="admin-panel-heading"><div><p class="eyebrow">SOURCE PORTFOLIO</p><h2>Wind measurement network</h2></div><button data-module="points">View points</button></div><dl><div><dt>Archive</dt><dd>${safe(metrics.source.archive)}</dd></div><div><dt>CSV files</dt><dd>${metrics.source.csv_file_count}</dd></div><div><dt>Total normalized records</dt><dd>${points.reduce((total, point) => total + point.reading_count, 0).toLocaleString()}</dd></div><div><dt>Latest observation</dt><dd>${fleet.last_reading_at.slice(0, 10)}</dd></div><div><dt>Average temperature</dt><dd>${fleet.average_temperature_c} °C</dd></div><div><dt>Average humidity</dt><dd>${fleet.average_humidity_pct}%</dd></div></dl></article><article class="admin-ai-card"><div class="admin-panel-heading"><div><p class="eyebrow">OUTAGE NOTIFICATIONS</p><h2>Email, TextBee SMS, and Web Push</h2></div><button data-module="alerts">Manage alerts</button></div><div class="admin-ai-metrics admin-alert-metrics"><div><strong>${emailRoutes}</strong><span>email routes</span></div><div><strong>${smsRoutes}</strong><span>SMS routes</span></div><div><strong>${browserRoutes}</strong><span>browser routes</span></div><div><strong>${deliveries.length}</strong><span>audit entries</span></div></div><p>Outage messages include asset unavailability, the Africa/Harare date and time, and the recorded downtime reason.</p></article></section>`;
     };
-    const pointTable = () => `<section class="admin-content-heading"><div><p class="eyebrow">SOURCE REGISTER</p><h1>Wind-point management</h1><p>Identity and latest measurement status from all eight archive folders.</p></div></section><section class="admin-table-card"><table><thead><tr><th>Wind point</th><th>Folder / logger</th><th>Records</th><th>Measured wind</th><th>Latest record</th><th>Status</th></tr></thead><tbody>${points.map(point => `<tr><td><b>${point.name}</b><small>${point.locality}</small></td><td>${point.source_folder}<small>${point.source_id}</small></td><td>${point.reading_count.toLocaleString()}</td><td>${fmt(point.average_wind_speed)} m/s</td><td>${point.last_reading_at.slice(0, 16).replace('T', ' ')}</td><td>${status(point.status)}</td></tr>`).join('')}</tbody></table></section>`;
-    const dataView = () => `<section class="admin-content-heading"><div><p class="eyebrow">DATA PROVENANCE</p><h1>Source-data administration</h1><p>Import coverage, transformations, duplicates, and measurement provenance.</p></div></section><section class="admin-card-grid"><article><small>Source archive</small><strong>${metrics.source.archive}</strong><span>SHA-256 ${metrics.source.sha256.slice(0, 12)}…</span></article><article><small>Folders / CSV files</small><strong>${metrics.source.folder_count} / ${metrics.source.csv_file_count}</strong><span>validated during import</span></article><article><small>Normalized readings</small><strong>${points.reduce((total, point) => total + point.reading_count, 0).toLocaleString()}</strong><span>${points.reduce((total, point) => total + point.source_file_count, 0)} source files</span></article></section><section class="admin-table-card"><table><thead><tr><th>Folder</th><th>Logger</th><th>First record</th><th>Last record</th><th>CSV files</th><th>Duplicate logger</th></tr></thead><tbody>${points.map(point => `<tr><td>${point.source_folder}</td><td>${point.source_id}</td><td>${point.first_reading_at.slice(0, 10)}</td><td>${point.last_reading_at.slice(0, 10)}</td><td>${point.source_file_count}</td><td>${point.shared_logger_folders.length ? `Shared with ${point.shared_logger_folders.join(', ')}` : 'No'}</td></tr>`).join('')}</tbody></table></section>`;
-    const forecastView = () => `<section class="admin-content-heading"><div><p class="eyebrow">MODEL PROVENANCE</p><h1>Forecast administration</h1><p>The forecast now retrains from the current imported dataset on every API process start.</p></div></section><section class="admin-card-grid"><article><small>Model version</small><strong>${forecast.model_version}</strong><span>transparent baseline</span></article><article><small>Training points</small><strong>${forecast.training.wind_points}</strong><span>all wind points</span></article><article><small>Daily site records</small><strong>${forecast.training.daily_site_records}</strong><span>aggregated measurements</span></article><article><small>Backtest MAE</small><strong>${forecast.backtest_mae} m/s</strong><span>holdout error</span></article></section><section class="admin-workspace-card"><div><p class="eyebrow">MODEL BASIS</p><h2>Measured weekday profile</h2><p>${forecast.model_basis}. Forecasts begin ${forecast.training.forecast_start}, after the latest imported observation on ${forecast.training.latest_observation}.</p></div><div class="admin-action-grid"><button data-route="/predictions">Open predictions<span>→</span></button><button data-route="/reports/analytics">Review analytics<span>→</span></button></div></section>`;
-    const usersView = () => `<section class="admin-content-heading"><div><p class="eyebrow">IDENTITY AND ACCESS</p><h1>User management</h1><p>Backend user records; independent of wind telemetry imports.</p></div><button data-action="create-user">Create user</button></section><section class="admin-user-summary"><article><small>Total users</small><strong>${users.length}</strong><span>directory records</span></article><article><small>Active users</small><strong>${users.filter(user => user.status === 'Active').length}</strong><span>enabled accounts</span></article></section><section class="admin-table-card"><table><thead><tr><th>User</th><th>Employee no.</th><th>Department</th><th>Role</th><th>Status</th><th>Last login</th></tr></thead><tbody>${users.map(user => `<tr><td><b>${user.name}</b><small>${user.email}</small></td><td>${user.ec_number}</td><td>${user.department || '—'}</td><td>${user.role}</td><td>${status(user.status)}</td><td>${user.last_login}</td></tr>`).join('')}</tbody></table></section>`;
+
+    const pointTable = () => `<section class="admin-content-heading"><div><p class="eyebrow">SOURCE REGISTER</p><h1>Wind-point management</h1><p>Identity and latest measurement status from all eight archive folders.</p></div></section><section class="admin-table-card"><table><thead><tr><th>Wind point</th><th>Folder / logger</th><th>Records</th><th>Measured wind</th><th>Latest record</th><th>Status</th></tr></thead><tbody>${points.map(point => `<tr><td><b>${safe(point.name)}</b><small>${safe(point.locality)}</small></td><td>${safe(point.source_folder)}<small>${safe(point.source_id)}</small></td><td>${point.reading_count.toLocaleString()}</td><td>${fmt(point.average_wind_speed)} m/s</td><td>${point.last_reading_at.slice(0, 16).replace('T', ' ')}</td><td>${status(point.status)}</td></tr>`).join('')}</tbody></table></section>`;
+    const dataView = () => `<section class="admin-content-heading"><div><p class="eyebrow">DATA PROVENANCE</p><h1>Source-data administration</h1><p>Import coverage, transformations, duplicates, and measurement provenance.</p></div></section><section class="admin-card-grid"><article><small>Source archive</small><strong>${safe(metrics.source.archive)}</strong><span>SHA-256 ${safe(metrics.source.sha256.slice(0, 12))}…</span></article><article><small>Folders / CSV files</small><strong>${metrics.source.folder_count} / ${metrics.source.csv_file_count}</strong><span>validated during import</span></article><article><small>Normalized readings</small><strong>${points.reduce((total, point) => total + point.reading_count, 0).toLocaleString()}</strong><span>${points.reduce((total, point) => total + point.source_file_count, 0)} source files</span></article></section><section class="admin-table-card"><table><thead><tr><th>Folder</th><th>Logger</th><th>First record</th><th>Last record</th><th>CSV files</th><th>Duplicate logger</th></tr></thead><tbody>${points.map(point => `<tr><td>${safe(point.source_folder)}</td><td>${safe(point.source_id)}</td><td>${point.first_reading_at.slice(0, 10)}</td><td>${point.last_reading_at.slice(0, 10)}</td><td>${point.source_file_count}</td><td>${point.shared_logger_folders.length ? `Shared with ${safe(point.shared_logger_folders.join(', '))}` : 'No'}</td></tr>`).join('')}</tbody></table></section>`;
+    const forecastView = () => `<section class="admin-content-heading"><div><p class="eyebrow">MODEL PROVENANCE</p><h1>Forecast administration</h1><p>The forecast now retrains from the current imported dataset on every API process start.</p></div></section><section class="admin-card-grid"><article><small>Model version</small><strong>${safe(forecast.model_version)}</strong><span>transparent baseline</span></article><article><small>Training points</small><strong>${forecast.training.wind_points}</strong><span>all wind points</span></article><article><small>Daily site records</small><strong>${forecast.training.daily_site_records}</strong><span>aggregated measurements</span></article><article><small>Backtest MAE</small><strong>${forecast.backtest_mae} m/s</strong><span>holdout error</span></article></section><section class="admin-workspace-card"><div><p class="eyebrow">MODEL BASIS</p><h2>Measured weekday profile</h2><p>${safe(forecast.model_basis)}. Forecasts begin ${safe(forecast.training.forecast_start)}, after the latest imported observation on ${safe(forecast.training.latest_observation)}.</p></div><div class="admin-action-grid"><button data-route="/predictions">Open predictions<span>→</span></button><button data-route="/reports/analytics">Review analytics<span>→</span></button></div></section>`;
+    const usersView = () => `<section class="admin-content-heading"><div><p class="eyebrow">IDENTITY AND ACCESS</p><h1>User management</h1><p>Backend user records; independent of wind telemetry imports.</p></div><button data-action="create-user">Create user</button></section><section class="admin-user-summary"><article><small>Total users</small><strong>${users.length}</strong><span>directory records</span></article><article><small>Active users</small><strong>${users.filter(user => user.status === 'Active').length}</strong><span>enabled accounts</span></article></section><section class="admin-table-card"><table><thead><tr><th>User</th><th>Employee no.</th><th>Department</th><th>Role</th><th>Status</th><th>Last login</th></tr></thead><tbody>${users.map(user => `<tr><td><b>${safe(user.name)}</b><small>${safe(user.email)}</small></td><td>${safe(user.ec_number)}</td><td>${safe(user.department || '—')}</td><td>${safe(user.role)}</td><td>${status(user.status)}</td><td>${safe(user.last_login)}</td></tr>`).join('')}</tbody></table></section>`;
+
+    const alertView = () => {
+      const activeRecipients = recipients.filter(item => item.active);
+      const activePushDevices = pushDevices.filter(item => item.active);
+      const activeSmsRoutes = activeRecipients.filter(item => item.sms_enabled).length;
+      const liveReady = initialAlertStatus.live_send_enabled && (
+        (initialAlertStatus.sms.configured && activeSmsRoutes > 0)
+        || (initialAlertStatus.push.configured && activePushDevices.length > 0)
+      );
+      const contactRows = recipients.length
+        ? recipients.map(item => `<tr><td><b>${safe(item.name)}</b><small>Added ${safe(item.created_at.slice(0, 10))}</small></td><td>${item.email_enabled ? `<b>${safe(item.email)}</b><small>Gmail</small>` : 'Disabled'}</td><td>${item.sms_enabled ? `<b>${safe(item.phone)}</b><small>Zimbabwe · TextBee</small>` : 'Disabled'}</td><td>${status(item.active ? 'Active' : 'Paused')}</td><td><div class="admin-row-actions"><button data-toggle-recipient="${safe(item.id)}">${item.active ? 'Pause' : 'Activate'}</button><button class="danger" data-delete-recipient="${safe(item.id)}">Remove</button></div></td></tr>`).join('')
+        : '<tr><td colspan="5"><div class="admin-empty-state"><b>No alert contacts yet</b><span>Onboard a Gmail address, Zimbabwean mobile number, or both.</span></div></td></tr>';
+      const pushRows = pushDevices.length
+        ? pushDevices.map(item => `<tr><td><b>${safe(item.name)}</b><small>Added ${safe(item.created_at.slice(0, 10))}</small></td><td><b>${safe(item.service)}</b><small>Endpoint and encryption keys are hidden</small></td><td>${status(item.active ? 'Active' : 'Paused')}</td><td><div class="admin-row-actions"><button data-toggle-push="${safe(item.id)}">${item.active ? 'Pause' : 'Activate'}</button><button class="danger" data-delete-push="${safe(item.id)}">Remove</button></div></td></tr>`).join('')
+        : '<tr><td colspan="4"><div class="admin-empty-state"><b>No browsers subscribed</b><span>Choose Enable on this browser and grant notification permission.</span></div></td></tr>';
+      const auditRows = deliveries.length
+        ? deliveries.slice(0, 20).map(item => `<tr><td><b>${safe(item.recipient_name)}</b>${item.asset_name ? `<small>${safe(item.asset_name)}</small>` : ''}</td><td>${safe(item.channel.toUpperCase())}</td><td>${safe(item.destination)}</td><td>${safe(new Date(item.created_at).toLocaleString('en-ZW'))}</td><td>${status(item.status)}${item.error ? `<small>${safe(item.error)}</small>` : ''}</td></tr>`).join('')
+        : '<tr><td colspan="5"><div class="admin-empty-state"><b>No delivery activity</b><span>Preview safely or send a confirmed live provider test.</span></div></td></tr>';
+      const workgroupCards = workgroups.length
+        ? workgroups.map(group => {
+          const members = group.recipient_ids.map(id => recipients.find(item => item.id === id)?.name).filter(Boolean) as string[];
+          return `<article class="admin-workgroup-card"><div><b>${safe(group.name)}</b><small>${members.length} member${members.length === 1 ? '' : 's'}${members.length ? ` · ${safe(members.join(', '))}` : ' · No recipients'}</small></div><button type="button" data-delete-workgroup="${safe(group.id)}" aria-label="Delete ${safe(group.name)}">×</button></article>`;
+        }).join('')
+        : '<p class="admin-workgroup-empty">No workgroups created yet.</p>';
+      return `<section class="admin-content-heading"><div><p class="eyebrow">OPERATIONAL NOTIFICATIONS</p><h1>Wind-asset outage alerts</h1><p>Manage Gmail, TextBee SMS, and browser push contacts notified when an asset transitions offline. Alerts state unavailability, local date and time, and the reason for downtime.</p></div><div class="admin-heading-actions"><button class="admin-secondary-action" data-action="simulate-alert">Preview alert</button><button class="admin-live-action" data-action="send-test-alert">Send test alert</button><button data-action="enable-push">Enable on this browser</button><button data-action="create-recipient">Add alert contact</button></div></section>
+        <section class="admin-alert-summary"><article><small>Active contacts</small><strong>${activeRecipients.length}</strong><span>${recipients.length} total registered</span></article><article><small>Subscribed browsers</small><strong>${activePushDevices.length}</strong><span>${pushDevices.length} devices registered</span></article><article><small>TextBee SMS</small><strong>${initialAlertStatus.sms.configured ? 'Ready' : 'API key needed'}</strong><span>${activeSmsRoutes} active Zimbabwe routes</span></article><article><small>Web Push</small><strong>${initialAlertStatus.push.configured ? 'Ready' : 'Setup needed'}</strong><span>Free · encrypted browser delivery</span></article></section>
+        <section class="admin-provider-note"><span class="${liveReady ? 'good-dot' : 'warning-dot'}"></span><div><b>${liveReady ? 'At least one live alert channel is ready' : 'Complete TextBee setup or enable a browser subscription'}</b><small>TextBee uses an outbound HTTPS API and the paired Android SIM · Web Push requires HTTPS in production · no provider callback listener · times use ${safe(initialAlertStatus.timezone)}.</small></div></section>
+        <section class="admin-table-card admin-recipient-table"><div class="admin-table-heading"><div><p class="eyebrow">CONTACT DIRECTORY</p><h2>Email and SMS recipients</h2></div><button class="admin-add-workgroup" data-action="create-workgroup">＋ Create workgroup</button></div><div class="admin-workgroup-list">${workgroupCards}</div><table><thead><tr><th>Recipient</th><th>Email channel</th><th>TextBee SMS</th><th>Status</th><th>Actions</th></tr></thead><tbody>${contactRows}</tbody></table></section>
+        <section class="admin-table-card admin-recipient-table"><div class="admin-table-heading"><div><p class="eyebrow">PUSH DEVICES</p><h2>Subscribed browsers</h2></div></div><table><thead><tr><th>Device</th><th>Push service</th><th>Status</th><th>Actions</th></tr></thead><tbody>${pushRows}</tbody></table></section>
+        <section class="admin-table-card admin-delivery-table"><div class="admin-table-heading"><div><p class="eyebrow">DELIVERY AUDIT</p><h2>Recent tests and alerts</h2></div></div><table><thead><tr><th>Recipient / asset</th><th>Channel</th><th>Destination</th><th>Time</th><th>Result</th></tr></thead><tbody>${auditRows}</tbody></table></section>`;
+    };
 
     const render = () => {
-      const view = active === 'dashboard' ? dashboard() : active === 'points' ? pointTable() : active === 'data' ? dataView() : active === 'forecast' ? forecastView() : usersView();
-      host!.innerHTML = `<section class="admin-console ${collapsed ? 'collapsed' : ''} ${dark ? 'admin-dark' : ''}"><aside class="admin-side"><div class="admin-side-brand"><span>ADMIN CONSOLE</span><button data-action="collapse">☰</button></div><nav>${modules.map(([id, label, icon]) => `<button class="${active === id ? 'active' : ''}" data-module="${id}"><i>${icon}</i><span>${label}</span></button>`).join('')}</nav></aside><section class="admin-main"><header class="admin-topbar"><label class="admin-search">⌕<input placeholder="Search modules" disabled></label><div class="admin-top-actions"><button data-action="theme">${dark ? '☀' : '◐'}</button><button class="admin-profile"><i>FM</i><span>Farai Makova<small>System Administrator</small></span></button></div></header><div class="admin-health"><span class="good-dot"></span> Source data connected · ${points.length} points · ${metrics.source.csv_file_count} CSV files</div><main class="admin-body">${view}</main></section></section>`;
+      const views: Record<string, () => string> = {dashboard, points: pointTable, data: dataView, forecast: forecastView, alerts: alertView, users: usersView};
+      const view = (views[active] || dashboard)();
+      host!.innerHTML = `<section class="admin-console ${collapsed ? 'collapsed' : ''} ${dark ? 'admin-dark' : ''}"><aside class="admin-side"><div class="admin-side-brand"><span>ADMIN CONSOLE</span><button data-action="collapse" aria-label="Collapse admin navigation">☰</button></div><nav>${modules.map(([id, label, icon]) => `<button class="${active === id ? 'active' : ''}" data-module="${id}"><i>${icon}</i><span>${label}</span></button>`).join('')}</nav></aside><section class="admin-main"><header class="admin-topbar"><label class="admin-search">⌕<input placeholder="Search modules" disabled></label><div class="admin-top-actions"><button data-action="theme" aria-label="Toggle colour theme">${dark ? '☀' : '◐'}</button><button class="admin-profile"><i>FM</i><span>Farai Makova<small>System Administrator</small></span></button></div></header><div class="admin-health"><span class="good-dot"></span> Source data connected · ${points.length} points · ${metrics.source.csv_file_count} CSV files</div><main class="admin-body">${view}</main></section></section>`;
       host!.dataset.enhanced = 'true';
       bind();
     };
+
+    const closeableModal = (html: string) => {
+      host!.insertAdjacentHTML('beforeend', html);
+      const modal = host!.querySelector<HTMLElement>('.admin-modal-backdrop:last-child')!;
+      modal.querySelector<HTMLButtonElement>('.admin-close')!.onclick = () => modal.remove();
+      modal.querySelectorAll<HTMLButtonElement>('[data-action="close-modal"]').forEach(button => button.onclick = () => modal.remove());
+      return modal;
+    };
+
+    const bindAlertFormControls = (form: HTMLFormElement) => {
+      const reasonChoice = form.querySelector<HTMLSelectElement>('[name="reason_choice"]')!;
+      const otherReason = form.querySelector<HTMLElement>('[data-other-reason]')!;
+      const otherInput = otherReason.querySelector<HTMLTextAreaElement>('textarea')!;
+      const audience = form.querySelector<HTMLSelectElement>('[name="audience"]')!;
+      const push = form.querySelector<HTMLInputElement>('[name="push"]');
+      const updateReason = () => {
+        const visible = reasonChoice.value === 'other';
+        otherReason.hidden = !visible;
+        otherInput.required = visible;
+        if (!visible) otherInput.value = '';
+      };
+      const updateAudience = () => {
+        form.querySelectorAll<HTMLElement>('[data-audience-detail]').forEach(detail => {
+          const visible = detail.dataset.audienceDetail === audience.value;
+          detail.hidden = !visible;
+          const select = detail.querySelector<HTMLSelectElement>('select');
+          if (select) select.required = visible;
+        });
+        if (push) {
+          const available = push.dataset.pushAvailable === 'true';
+          push.disabled = audience.value !== 'all' || !available;
+          if (audience.value !== 'all') push.checked = false;
+          else if (available) push.checked = true;
+        }
+      };
+      reasonChoice.onchange = updateReason;
+      audience.onchange = updateAudience;
+      updateReason();
+      updateAudience();
+    };
+
+    const alertFormValues = (data: FormData) => {
+      const audience = String(data.get('audience') || 'all');
+      return {
+        reason: data.get('reason_choice') === 'other' ? String(data.get('reason_other') || '').trim() : data.get('reason_choice'),
+        audience,
+        audience_id: audience === 'recipient' ? data.get('recipient_id') : audience === 'workgroup' ? data.get('workgroup_id') : null,
+      };
+    };
+
     const bind = () => {
       host!.querySelectorAll<HTMLElement>('[data-module]').forEach(button => button.onclick = () => { active = button.dataset.module || 'dashboard'; render(); });
       host!.querySelectorAll<HTMLButtonElement>('[data-route]').forEach(button => button.onclick = () => navigateApp(button.dataset.route || '/'));
       host!.querySelector<HTMLButtonElement>('[data-action="collapse"]')!.onclick = () => { collapsed = !collapsed; render(); };
       host!.querySelector<HTMLButtonElement>('[data-action="theme"]')!.onclick = () => { dark = !dark; render(); };
+
       host!.querySelector<HTMLButtonElement>('[data-action="create-user"]')?.addEventListener('click', () => {
-        host!.insertAdjacentHTML('beforeend', userModal());
-        const modal = host!.querySelector<HTMLElement>('.admin-modal-backdrop')!;
-        modal.querySelector<HTMLButtonElement>('.admin-close')!.onclick = () => modal.remove();
-        modal.querySelector<HTMLFormElement>('[data-user-form]')!.onsubmit = async event => {
+        const modal = closeableModal(userModal());
+        const form = modal.querySelector<HTMLFormElement>('[data-user-form]')!;
+        form.onsubmit = async event => {
           event.preventDefault();
-          const payload = Object.fromEntries(new FormData(event.currentTarget as HTMLFormElement));
-          const response = await fetch(`${API}/admin/users`, {method: 'POST', headers: {...headers, 'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
-          if (response.ok) { users = [...users, await response.json()]; modal.remove(); render(); }
+          try {
+            const payload = Object.fromEntries(new FormData(form));
+            users = [...users, await apiRequest<AdminUser>('/admin/users', 'POST', payload)];
+            modal.remove();
+            render();
+          } catch (error) { showFormError(form, error); }
         };
+      });
+
+      host!.querySelector<HTMLButtonElement>('[data-action="create-recipient"]')?.addEventListener('click', () => {
+        const modal = closeableModal(recipientModal());
+        const form = modal.querySelector<HTMLFormElement>('[data-recipient-form]')!;
+        form.onsubmit = async event => {
+          event.preventDefault();
+          const data = new FormData(form);
+          const payload = {
+            name: data.get('name'), email: data.get('email'), phone: data.get('phone'),
+            email_enabled: data.has('email_enabled'), sms_enabled: data.has('sms_enabled'), active: true,
+          };
+          try {
+            recipients = [...recipients, await apiRequest<AlertRecipient>('/admin/alert-recipients', 'POST', payload)];
+            modal.remove();
+            render();
+          } catch (error) { showFormError(form, error); }
+        };
+      });
+
+      host!.querySelector<HTMLButtonElement>('[data-action="create-workgroup"]')?.addEventListener('click', () => {
+        const modal = closeableModal(workgroupModal(recipients));
+        const form = modal.querySelector<HTMLFormElement>('[data-workgroup-form]')!;
+        form.onsubmit = async event => {
+          event.preventDefault();
+          const data = new FormData(form);
+          try {
+            workgroups = [...workgroups, await apiRequest<AlertWorkgroup>('/admin/alert-workgroups', 'POST', {
+              name: data.get('name'),
+              recipient_ids: data.getAll('recipient_ids'),
+            })];
+            modal.remove();
+            render();
+          } catch (error) { showFormError(form, error); }
+        };
+      });
+
+      host!.querySelector<HTMLButtonElement>('[data-action="enable-push"]')?.addEventListener('click', async event => {
+        const button = event.currentTarget as HTMLButtonElement;
+        button.disabled = true;
+        button.textContent = 'Requesting permission…';
+        try {
+          if (!window.isSecureContext || !('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+            throw new Error('This browser needs HTTPS (or localhost) and Web Push support');
+          }
+          if (!initialAlertStatus.push.configured || !initialAlertStatus.push.public_key) {
+            throw new Error('Web Push server keys are not configured');
+          }
+          const permission = await Notification.requestPermission();
+          if (permission !== 'granted') throw new Error('Notification permission was not granted');
+          const registration = await navigator.serviceWorker.register('/push-worker.js', {scope: '/'});
+          await navigator.serviceWorker.ready;
+          const existing = await registration.pushManager.getSubscription();
+          const subscription = existing || await registration.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: applicationServerKey(initialAlertStatus.push.public_key),
+          });
+          const suggestedName = `${navigator.platform || 'Browser'} · ${new Date().toLocaleDateString('en-ZW')}`;
+          const name = window.prompt('Name this browser for the alert directory:', suggestedName)?.trim();
+          if (!name) throw new Error('A device name is required to register this browser');
+          const registered = await apiRequest<PushDevice>('/admin/push-subscriptions', 'POST', {
+            name,
+            subscription: subscription.toJSON(),
+          });
+          pushDevices = [...pushDevices.filter(item => item.id !== registered.id), registered];
+          initialAlertStatus.push.subscribers = pushDevices.filter(item => item.active).length;
+          render();
+        } catch (error) {
+          button.disabled = false;
+          button.textContent = 'Enable on this browser';
+          window.alert(error instanceof Error ? error.message : 'Browser notifications could not be enabled');
+        }
+      });
+
+      host!.querySelector<HTMLButtonElement>('[data-action="simulate-alert"]')?.addEventListener('click', () => {
+        const modal = closeableModal(simulationModal(points, recipients, workgroups));
+        const form = modal.querySelector<HTMLFormElement>('[data-simulation-form]')!;
+        bindAlertFormControls(form);
+        form.onsubmit = async event => {
+          event.preventDefault();
+          const data = new FormData(form);
+          const channels = ['email', 'push', 'sms'].filter(channel => data.has(channel));
+          try {
+            const result = await apiRequest<AlertResult>('/admin/alerts/simulate', 'POST', {
+              turbine_id: Number(data.get('turbine_id')),
+              occurred_at: data.get('occurred_at'),
+              channels,
+              ...alertFormValues(data),
+            });
+            deliveries = [...result.deliveries, ...deliveries].slice(0, 20);
+            modal.remove();
+            const resultModal = closeableModal(alertResultModal(result));
+            resultModal.querySelector<HTMLButtonElement>('[data-action="close-result"]')!.onclick = () => { resultModal.remove(); render(); };
+          } catch (error) { showFormError(form, error); }
+        };
+      });
+
+      host!.querySelector<HTMLButtonElement>('[data-action="send-test-alert"]')?.addEventListener('click', () => {
+        const modal = closeableModal(testSendModal(points, recipients, workgroups, initialAlertStatus.email.configured, initialAlertStatus.push.configured, initialAlertStatus.sms.configured));
+        const form = modal.querySelector<HTMLFormElement>('[data-test-send-form]')!;
+        bindAlertFormControls(form);
+        form.onsubmit = async event => {
+          event.preventDefault();
+          const data = new FormData(form);
+          const channels = ['email', 'push', 'sms'].filter(channel => data.has(channel));
+          const submit = form.querySelector<HTMLButtonElement>('button[type="submit"], .admin-danger-action');
+          if (submit) { submit.disabled = true; submit.textContent = 'Sending securely…'; }
+          try {
+            const result = await apiRequest<AlertResult>('/admin/alerts/test-send', 'POST', {
+              turbine_id: Number(data.get('turbine_id')),
+              occurred_at: data.get('occurred_at'),
+              channels,
+              confirm_delivery: data.has('confirm_delivery'),
+              ...alertFormValues(data),
+            });
+            deliveries = [...result.deliveries, ...deliveries].slice(0, 20);
+            modal.remove();
+            const resultModal = closeableModal(alertResultModal(result));
+            resultModal.querySelector<HTMLButtonElement>('[data-action="close-result"]')!.onclick = () => { resultModal.remove(); render(); };
+          } catch (error) {
+            if (submit) { submit.disabled = false; submit.textContent = 'Send actual test'; }
+            showFormError(form, error);
+          }
+        };
+      });
+
+      host!.querySelectorAll<HTMLButtonElement>('[data-toggle-recipient]').forEach(button => button.onclick = async () => {
+        const recipient = recipients.find(item => item.id === button.dataset.toggleRecipient);
+        if (!recipient) return;
+        button.disabled = true;
+        try {
+          const updated = await apiRequest<AlertRecipient>(`/admin/alert-recipients/${recipient.id}`, 'PUT', {...recipient, active: !recipient.active});
+          recipients = recipients.map(item => item.id === updated.id ? updated : item);
+          render();
+        } catch (error) {
+          button.disabled = false;
+          window.alert(error instanceof Error ? error.message : 'Recipient could not be updated');
+        }
+      });
+
+      host!.querySelectorAll<HTMLButtonElement>('[data-delete-recipient]').forEach(button => button.onclick = async () => {
+        const recipient = recipients.find(item => item.id === button.dataset.deleteRecipient);
+        if (!recipient || !window.confirm(`Remove ${recipient.name} from outage alerts?`)) return;
+        try {
+          await apiRequest(`/admin/alert-recipients/${recipient.id}`, 'DELETE');
+          recipients = recipients.filter(item => item.id !== recipient.id);
+          workgroups = workgroups.map(group => ({...group, recipient_ids: group.recipient_ids.filter(id => id !== recipient.id)}));
+          render();
+        } catch (error) { window.alert(error instanceof Error ? error.message : 'Recipient could not be removed'); }
+      });
+
+      host!.querySelectorAll<HTMLButtonElement>('[data-delete-workgroup]').forEach(button => button.onclick = async () => {
+        const workgroup = workgroups.find(item => item.id === button.dataset.deleteWorkgroup);
+        if (!workgroup || !window.confirm(`Delete the ${workgroup.name} workgroup? Recipients will not be removed.`)) return;
+        try {
+          await apiRequest(`/admin/alert-workgroups/${workgroup.id}`, 'DELETE');
+          workgroups = workgroups.filter(item => item.id !== workgroup.id);
+          render();
+        } catch (error) { window.alert(error instanceof Error ? error.message : 'Workgroup could not be removed'); }
+      });
+
+      host!.querySelectorAll<HTMLButtonElement>('[data-toggle-push]').forEach(button => button.onclick = async () => {
+        const device = pushDevices.find(item => item.id === button.dataset.togglePush);
+        if (!device) return;
+        button.disabled = true;
+        try {
+          const updated = await apiRequest<PushDevice>(`/admin/push-subscriptions/${device.id}`, 'PUT', {active: !device.active});
+          pushDevices = pushDevices.map(item => item.id === updated.id ? updated : item);
+          render();
+        } catch (error) {
+          button.disabled = false;
+          window.alert(error instanceof Error ? error.message : 'Push device could not be updated');
+        }
+      });
+
+      host!.querySelectorAll<HTMLButtonElement>('[data-delete-push]').forEach(button => button.onclick = async () => {
+        const device = pushDevices.find(item => item.id === button.dataset.deletePush);
+        if (!device || !window.confirm(`Remove ${device.name} from browser alerts?`)) return;
+        try {
+          await apiRequest(`/admin/push-subscriptions/${device.id}`, 'DELETE');
+          pushDevices = pushDevices.filter(item => item.id !== device.id);
+          render();
+        } catch (error) { window.alert(error instanceof Error ? error.message : 'Push device could not be removed'); }
       });
     };
     render();
