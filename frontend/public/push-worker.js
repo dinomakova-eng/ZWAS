@@ -5,7 +5,7 @@ self.addEventListener('push', event => {
   } catch (_error) {
     payload = {body: event.data ? event.data.text() : 'A wind asset alert is available.'};
   }
-  const title = payload.title || 'ZETDC wind asset alert';
+  const title = payload.title || 'Wind Resource Assessment System alert';
   event.waitUntil(self.registration.showNotification(title, {
     body: payload.body || 'A wind asset status changed.',
     icon: payload.icon || '/zesa-logo.png',

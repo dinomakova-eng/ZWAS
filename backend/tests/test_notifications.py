@@ -117,7 +117,7 @@ def test_simulation_builds_local_time_previews_without_calling_providers(tmp_pat
     assert "Reason for downtime: Logger communications link unavailable" in result["email_preview"]
     assert "OFFLINE / UNAVAILABLE" in result["push_preview"]
     assert result["sms_preview"].startswith("Wind Resource Assessment System ALERT:")
-    assert "ZETDC" not in result["sms_preview"]
+    assert all("ZETDC" not in result[field] for field in ("subject", "email_preview", "push_preview", "sms_preview"))
     assert all(item["status"] == "simulated" for item in result["deliveries"])
 
 

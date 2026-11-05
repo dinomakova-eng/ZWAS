@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Daily predictions popup</title>
+  <style>
+    *{box-sizing:border-box}html,body{width:1200px;height:720px;margin:0;overflow:hidden;font-family:Arial,sans-serif;background:#06182f}
+    .backdrop{display:grid;place-items:center;width:100%;height:100%;padding:34px;background:linear-gradient(145deg,#05223e,#04162a)}
+    .modal{display:flex;flex-direction:column;width:1100px;height:642px;overflow:hidden;border:1px solid #b8d7e9;border-radius:16px;background:#f7fbfe;box-shadow:0 28px 80px #00192e99;color:#173e64}
+    header{display:flex;align-items:flex-start;justify-content:space-between;gap:20px;padding:22px 24px 18px;border-bottom:1px solid #d6e6f0;background:#fff}
+    .eyebrow{margin:0;color:#087fc3;font-size:11px;font-weight:900;letter-spacing:1.1px}.predictive{display:inline-block;margin-left:10px;padding:4px 8px;border-radius:999px;background:#dff5ff;color:#086d9f;font-size:9px;vertical-align:2px}
+    h1{margin:4px 0 6px;color:#082f62;font-size:28px}.sub{margin:0;color:#5a7892;font-size:12px}
+    .actions{display:flex;gap:8px}.actions button{height:38px;padding:0 13px;border:1px solid #b9d6e7;border-radius:8px;background:#eef7fc;color:#075b9e;font-size:10px;font-weight:800}.actions .download{border-color:#087fc3;background:#087fc3;color:#fff}.actions .close{width:38px;padding:0;font-size:24px}
+    .context{display:flex;gap:30px;padding:13px 24px;border-bottom:1px solid #d6e6f0;background:#eef7fc;color:#54738e;font-size:11px}.context b{color:#075b9e}
+    .table-wrap{flex:1;overflow:hidden;background:#fff}table{width:100%;border-collapse:collapse}th{padding:12px 16px;border-bottom:1px solid #c9dfea;background:#e7f3fa;color:#476b87;font-size:9px;text-align:left;text-transform:uppercase;letter-spacing:.5px}td{padding:12px 16px;border-bottom:1px solid #e5eef4;color:#365b78;font-size:12px;white-space:nowrap}tbody tr:nth-child(even){background:#f8fbfd}td b{display:block;color:#087fc3}td strong{display:block;color:#173e64}td small{display:block;margin-top:3px;color:#7890a4;font-size:9px}.forecast{font-weight:800;color:#075b9e}
+    footer{padding:12px 24px;border-top:1px solid #d6e6f0;background:#f2f8fc;color:#58768f;font-size:10px}.model{float:right;color:#075b9e;font-weight:800}
+  </style>
+</head>
+<body>
+  <main class="backdrop">
+    <section class="modal" role="dialog" aria-label="Daily predictions">
+      <header>
+        <div>
+          <p class="eyebrow">DAY-BY-DAY FORECAST <span class="predictive">AI / ML PREDICTIVE OUTPUT</span></p>
+          <h1>30-day predictions</h1>
+          <p class="sub">All eight wind points · Wind Masts</p>
+        </div>
+        <div class="actions"><button>Print</button><button class="download">Download CSV</button><button>Export JSON</button><button class="close">×</button></div>
+      </header>
+      <div class="context"><span><b>30</b> forecast days</span><span>Selected measure: <b>Mean wind speed</b></span><span>Model: <b>Autoregressive regression · rolling-validation selected</b></span></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Day</th><th>Date</th><th>Forecast wind</th><th>Air density</th><th>Predictive basis</th></tr></thead>
+          <tbody>
+            <tr><td><b>Day 1</b></td><td><strong>Tuesday, 16 June</strong><small>2026-06-16</small></td><td class="forecast">1.17 m/s</td><td>1.0842 kg/m³</td><td>Measured history + seasonal features</td></tr>
+            <tr><td><b>Day 2</b></td><td><strong>Wednesday, 17 June</strong><small>2026-06-17</small></td><td class="forecast">1.19 m/s</td><td>1.0838 kg/m³</td><td>Validated adaptive model</td></tr>
+            <tr><td><b>Day 3</b></td><td><strong>Thursday, 18 June</strong><small>2026-06-18</small></td><td class="forecast">1.21 m/s</td><td>1.0831 kg/m³</td><td>Autoregressive forecast</td></tr>
+            <tr><td><b>Day 4</b></td><td><strong>Friday, 19 June</strong><small>2026-06-19</small></td><td class="forecast">1.18 m/s</td><td>1.0827 kg/m³</td><td>Rolling-validation selected</td></tr>
+            <tr><td><b>Day 5</b></td><td><strong>Saturday, 20 June</strong><small>2026-06-20</small></td><td class="forecast">1.20 m/s</td><td>1.0824 kg/m³</td><td>Measured trend + seasonality</td></tr>
+            <tr><td><b>Day 6</b></td><td><strong>Sunday, 21 June</strong><small>2026-06-21</small></td><td class="forecast">1.22 m/s</td><td>1.0820 kg/m³</td><td>Validated adaptive model</td></tr>
+            <tr><td><b>Day 7</b></td><td><strong>Monday, 22 June</strong><small>2026-06-22</small></td><td class="forecast">1.16 m/s</td><td>1.0817 kg/m³</td><td>Autoregressive forecast</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <footer>Wind Masts · validated-regression-2.1 <span class="model">Prediction export and print-ready daily register</span></footer>
+    </section>
+  </main>
+</body>
+</html>

@@ -22,6 +22,7 @@ from pywebpush import WebPushException, webpush
 
 
 HARARE = ZoneInfo("Africa/Harare")
+ALERT_BRAND = "Wind Resource Assessment System"
 DEFAULT_STORE = Path(__file__).resolve().parents[1] / "data" / "alert_settings.json"
 GMAIL_PATTERN = re.compile(r"^[^@\s]+@gmail\.com$", re.IGNORECASE)
 ZIMBABWE_MOBILE_PATTERN = re.compile(r"^\+2637\d{8}$")
@@ -502,11 +503,11 @@ class AlertService:
             for key in ("district", "province")
             if str(asset.get(key, "")).strip()
         )
-        subject = f"ZETDC wind asset offline: {asset['name']}"
+        subject = f"{ALERT_BRAND} wind asset offline: {asset['name']}"
         push_body = f"{asset['name']} is OFFLINE / UNAVAILABLE. {display_time}. Reason: {reason}"
-        sms_body = f"Wind Resource Assessment System ALERT: {asset['name']} is OFFLINE / UNAVAILABLE. {display_time}. Reason: {reason}"
+        sms_body = f"{ALERT_BRAND} ALERT: {asset['name']} is OFFLINE / UNAVAILABLE. {display_time}. Reason: {reason}"
         email_body = (
-            "ZETDC Wind Asset Unavailability Alert\n\n"
+            f"{ALERT_BRAND} Wind Asset Unavailability Alert\n\n"
             f"Asset: {asset['name']}\n"
             "Status: OFFLINE / UNAVAILABLE\n"
             f"Date and time: {display_time}\n"
