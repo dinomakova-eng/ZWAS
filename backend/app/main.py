@@ -24,6 +24,7 @@ from .metrics import calculate_metrics
 from .notifications import alert_service, alert_store
 from .open_meteo import collect_open_meteo, cached_open_meteo, current_month_period, live_forecast_days, live_readings, live_stations, summarize_province_period
 from .osm import reverse_osm_location
+from .solar_live import live_solar_africa, live_solar_at
 from .solar_resource import solar_resource_at
 
 app = FastAPI(title="Wind Resource Assessment System API")
@@ -376,6 +377,22 @@ def environment_solar_resource(lat: float, lon: float, current=Depends(user)):
     if resource is None:
         raise HTTPException(404, "Solar resource data is not available at this location")
     return resource
+
+@app.get("/environment/solar-live-africa")
+def environment_solar_live_africa(current=Depends(user)):
+    try:
+        return live_solar_africa()
+    except (OSError, TypeError, ValueError, json.JSONDecodeError) as error:
+        raise HTTPException(502, "Live Africa solar irradiance is temporarily unavailable") from error
+
+@app.get("/environment/solar-live")
+def environment_solar_live(lat: float, lon: float, current=Depends(user)):
+    if not (-40 <= lat <= 40 and -20 <= lon <= 55):
+        raise HTTPException(400, "Coordinates must be within the Africa live solar coverage")
+    try:
+        return live_solar_at(lat, lon)
+    except (OSError, TypeError, ValueError, json.JSONDecodeError) as error:
+        raise HTTPException(502, "Live solar irradiance is temporarily unavailable") from error
 
 @app.get("/environment/location")
 def environment_location(lat: float, lon: float, current=Depends(user)):

@@ -5,6 +5,7 @@ import {getApiData, getJsonResource} from './data-client';
 const IRENA_WMS = 'https://irena-ga.azurewebsites.net/geoserver/wms';
 const IRENA_LAYER = 'vortex:M.100.year';
 const ZIMBABWE_VIEW: L.LatLngBoundsExpression = [[-22.55, 25.15], [-15.55, 33.15]];
+const SOLAR_IRRADIANCE_IMAGE_BOUNDS: L.LatLngBoundsExpression = [[-23, 25], [-15, 34]];
 
 const focusZimbabwe = (map: L.Map) => {
   map.fitBounds(ZIMBABWE_VIEW, { padding: [16, 16] });
@@ -58,6 +59,44 @@ type SolarResourceResponse = {
   source_last_modified: string;
   downloaded_at: string;
   resolution_degrees: number;
+};
+
+type LiveSolarPointResponse = {
+  latitude: number;
+  longitude: number;
+  ghi_w_m2: number | null;
+  dni_w_m2: number | null;
+  dhi_w_m2: number | null;
+  is_day: boolean;
+  observed_at?: string;
+  period: string;
+  source: string;
+  provider: string;
+  unit: string;
+};
+
+type LiveSolarAfricaResponse = {
+  metadata: {
+    provider: string;
+    variable: string;
+    label: string;
+    unit: string;
+    period: string;
+    collected_at: string;
+    valid_time?: string;
+    stale?: boolean;
+  };
+  grid: {
+    north: number;
+    south: number;
+    west: number;
+    east: number;
+    rows: number;
+    cols: number;
+    latitudes: number[];
+    longitudes: number[];
+    values_w_m2: Array<number | null>;
+  };
 };
 
 type OsmLocation = {
@@ -145,7 +184,7 @@ type LayerKey = 'annualWind' | 'solarRadiance' | 'liveWind' | 'mastWind' | 'regi
 
 const layerLabels: Array<{ key: LayerKey; label: string; className: string }> = [
   { key: 'annualWind', label: 'IRENA annual wind · 100 m', className: 'wind' },
-  { key: 'solarRadiance', label: 'Solar radiance · GHI', className: 'solar' },
+  { key: 'solarRadiance', label: 'Solar irradiance · live Africa + Zimbabwe', className: 'solar' },
   { key: 'liveWind', label: 'Live wind conditions · 10 m', className: 'live-wind' },
   { key: 'mastWind', label: 'Wind Masts', className: 'mast-wind' },
   { key: 'regions', label: 'ZETDC regional boundaries', className: 'regions' },
@@ -195,6 +234,68 @@ const windColor = (windSpeed: number) => {
   if (windSpeed < 6) return '#00b8a9';
   if (windSpeed < 7.5) return '#f2c94c';
   return '#eb5757';
+};
+
+const clamp = (value: number, minimum = 0, maximum = 1) => Math.max(minimum, Math.min(maximum, value));
+
+const liveSolarColor = (irradiance: number): [number, number, number, number] => {
+  if (!Number.isFinite(irradiance) || irradiance <= 2) return [255, 247, 188, 0];
+  const stops: Array<[number, [number, number, number]]> = [
+    [0, [255, 247, 188]],
+    [.25, [254, 227, 145]],
+    [.5, [254, 196, 79]],
+    [.75, [254, 119, 38]],
+    [1, [215, 48, 31]],
+  ];
+  const amount = clamp(irradiance / 1000);
+  const scaled = amount * (stops.length - 1);
+  const left = Math.min(stops.length - 2, Math.floor(scaled));
+  const mix = scaled - left;
+  const first = stops[left][1];
+  const second = stops[left + 1][1];
+  return [
+    Math.round(first[0] + (second[0] - first[0]) * mix),
+    Math.round(first[1] + (second[1] - first[1]) * mix),
+    Math.round(first[2] + (second[2] - first[2]) * mix),
+    Math.round(58 + amount * 112),
+  ];
+};
+
+const liveSolarRaster = (payload: LiveSolarAfricaResponse) => {
+  const { rows, cols, values_w_m2: values } = payload.grid;
+  if (rows < 2 || cols < 2 || values.length !== rows * cols) throw new Error('Invalid live solar grid');
+  const width = Math.max(540, (cols - 1) * 40);
+  const height = Math.max(600, (rows - 1) * 40);
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('Canvas rendering is unavailable');
+  const image = context.createImageData(width, height);
+  const valueAt = (row: number, column: number) => {
+    const value = Number(values[row * cols + column]);
+    return Number.isFinite(value) ? Math.max(0, value) : 0;
+  };
+  for (let y = 0; y < height; y += 1) {
+    const gridY = y / (height - 1) * (rows - 1);
+    const top = Math.min(rows - 2, Math.floor(gridY));
+    const yMix = gridY - top;
+    for (let x = 0; x < width; x += 1) {
+      const gridX = x / (width - 1) * (cols - 1);
+      const left = Math.min(cols - 2, Math.floor(gridX));
+      const xMix = gridX - left;
+      const topValue = valueAt(top, left) * (1 - xMix) + valueAt(top, left + 1) * xMix;
+      const bottomValue = valueAt(top + 1, left) * (1 - xMix) + valueAt(top + 1, left + 1) * xMix;
+      const [red, green, blue, alpha] = liveSolarColor(topValue * (1 - yMix) + bottomValue * yMix);
+      const offset = (y * width + x) * 4;
+      image.data[offset] = red;
+      image.data[offset + 1] = green;
+      image.data[offset + 2] = blue;
+      image.data[offset + 3] = alpha;
+    }
+  }
+  context.putImageData(image, 0, 0);
+  return canvas.toDataURL('image/png');
 };
 
 const compactWindValue = (value: number | undefined) => Number.isFinite(Number(value)) ? Number(value).toFixed(2) : '—';
@@ -254,21 +355,21 @@ const solarAnalysisPopup = (
   resource: SolarResourceResponse | null,
   pending = true,
 ) => `<div class="environment-wind-popup environment-solar-popup">
-  <header><small>SOLAR RADIANCE DETAIL</small><strong>${safeText(title)}</strong><span>${point.lat.toFixed(5)}, ${point.lng.toFixed(5)}</span></header>
-  ${resource ? `<div class="environment-solar-context">
-    <span><small>Location</small><b>${safeText(title)}</b></span>
-    <span><small>Coordinates</small><b>${point.lat.toFixed(5)}, ${point.lng.toFixed(5)}</b></span>
-    <span><small>ZESA region</small><b>${safeText(resource.region || 'Not available')}</b></span>
-    <span><small>ZESA district</small><b>${safeText(resource.district || 'Not available')}</b></span>
-  </div>
-  <div class="environment-solar-metrics">
-    <article><small>GHI</small><strong>${resource.ghi_kwh_m2_day.toFixed(3)}</strong><span>kWh/m²/day</span><p>Global horizontal irradiation</p></article>
-    <article><small>DNI</small><strong>${resource.dni_kwh_m2_day.toFixed(3)}</strong><span>kWh/m²/day</span><p>Direct normal irradiation</p></article>
-    <article><small>PVOUT</small><strong>${resource.pvout_kwh_kwp_day.toFixed(3)}</strong><span>kWh/kWp/day</span><p>Photovoltaic power potential</p></article>
-  </div>
-  <footer>${safeText(resource.source)} · ${safeText(resource.period)} · local copy downloaded ${safeText(resource.downloaded_at)}</footer>`
-    : pending ? '<div class="environment-wind-loading"><i></i><span>Reading GHI, DNI and PVOUT for this location…</span></div>' : '<div class="environment-wind-loading unavailable"><span>Solar resource values are unavailable at this location.</span></div>'}
-</div>`;
+    <header><small>SOLAR RADIANCE DETAIL</small><strong>${safeText(title)}</strong><span>${point.lat.toFixed(5)}, ${point.lng.toFixed(5)}</span></header>
+    ${resource ? `<div class="environment-solar-context">
+      <span><small>Location</small><b>${safeText(title)}</b></span>
+      <span><small>Coordinates</small><b>${point.lat.toFixed(5)}, ${point.lng.toFixed(5)}</b></span>
+      <span><small>ZESA region</small><b>${safeText(resource.region || 'Not available')}</b></span>
+      <span><small>ZESA district</small><b>${safeText(resource.district || 'Not available')}</b></span>
+    </div>
+    <div class="environment-solar-metrics">
+      <article><small>GHI</small><strong>${resource.ghi_kwh_m2_day.toFixed(3)}</strong><span>kWh/m²/day</span><p>Global horizontal irradiation</p></article>
+      <article><small>DNI</small><strong>${resource.dni_kwh_m2_day.toFixed(3)}</strong><span>kWh/m²/day</span><p>Direct normal irradiation</p></article>
+      <article><small>PVOUT</small><strong>${resource.pvout_kwh_kwp_day.toFixed(3)}</strong><span>kWh/kWp/day</span><p>Photovoltaic power potential</p></article>
+    </div>
+    <footer>${safeText(resource.source)} · ${safeText(resource.period)}</footer>`
+      : pending ? '<div class="environment-wind-loading"><i></i><span>Reading GHI, DNI and PVOUT for this location…</span></div>' : '<div class="environment-wind-loading unavailable"><span>Solar resource values are unavailable at this location. Select a point inside Zimbabwe.</span></div>'}
+  </div>`;
 
 const routeDistance = (point: L.LatLng, feature: any) => {
   const lines = feature.geometry?.type === 'MultiLineString' ? feature.geometry.coordinates : [feature.geometry?.coordinates || []];
@@ -311,10 +412,11 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
   const [layerVisibility, setLayerVisibility] = useState(initialLayerVisibility);
   const [copyStatus, setCopyStatus] = useState('');
   const [status, setStatus] = useState('Loading annual, live, Wind Masts and ZESA spatial layers…');
+  const [liveSolarStatus, setLiveSolarStatus] = useState({ state: 'loading', label: 'Loading live Africa irradiance…' });
   const [selection, setSelection] = useState<Selection>({
     label: 'MAP INSPECTOR',
     title: 'Explore Zimbabwe',
-    note: 'Select a live wind halo, Wind Mast, grid asset, or any location on the map. Turn on solar radiance to inspect GHI, DNI and PVOUT.',
+    note: 'Select a live wind halo, Wind Mast, grid asset, or any location on the map. Turn on solar irradiance to inspect GHI, DNI and PVOUT.',
     rows: [['Default map', 'Wind resource and grid intelligence'], ['Solar filter', 'Available on demand'], ['Map interaction', 'Pan, zoom and inspect']],
   });
 
@@ -363,6 +465,8 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
     leafletMapRef.current = map;
     map.createPane('windResource');
     map.getPane('windResource')!.style.zIndex = '240';
+    map.createPane('solarAfrica');
+    map.getPane('solarAfrica')!.style.zIndex = '245';
     map.createPane('solarResource');
     map.getPane('solarResource')!.style.zIndex = '250';
     map.createPane('regionalBoundaries');
@@ -393,11 +497,13 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
     }).addTo(map);
     windLayerRef.current = windResource;
     const solarRadiance = L.imageOverlay(
-      '/gis/zimbabwe-solar-ghi.png',
-      [[-23, 25], [-15, 34]],
-      { pane: 'solarResource', opacity: .74, interactive: false, attribution: 'Global Solar Atlas 2.0 · World Bank / ESMAP / Solargis' },
+      '/gis/zimbabwe-solar-irradiance-seamless-v2.png',
+      SOLAR_IRRADIANCE_IMAGE_BOUNDS,
+      { pane: 'solarResource', opacity: .78, interactive: false, alt: 'Seamless Zimbabwe solar irradiance GHI map' },
     );
-    mapLayersRef.current = { annualWind: windResource, solarRadiance };
+    const liveSolarAfricaLayers = L.layerGroup();
+    const solarLayers = L.layerGroup([liveSolarAfricaLayers, solarRadiance]);
+    mapLayersRef.current = { annualWind: windResource, solarRadiance: solarLayers };
     L.control.scale({ imperial: false, position: 'bottomright' }).addTo(map);
     focusZimbabwe(map);
     requestAnimationFrame(() => map.invalidateSize());
@@ -405,6 +511,31 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
     const json = <T,>(url: string): Promise<T> => url.startsWith('/api/')
       ? getApiData<T>(url.slice(4), token)
       : getJsonResource<T>(url);
+
+    const loadLiveSolarAfrica = async () => {
+      try {
+        const payload = await json<LiveSolarAfricaResponse>('/api/environment/solar-live-africa');
+        if (disposed) return;
+        const liveOverlay = L.imageOverlay(
+          liveSolarRaster(payload),
+          [[payload.grid.south, payload.grid.west], [payload.grid.north, payload.grid.east]],
+          { pane: 'solarAfrica', opacity: .76, interactive: false, alt: 'Live Africa solar irradiance overlay' },
+        );
+        liveSolarAfricaLayers.clearLayers();
+        liveSolarAfricaLayers.addLayer(liveOverlay);
+        const valid = payload.metadata.valid_time ? `${payload.metadata.valid_time} UTC` : 'latest model hour';
+        setLiveSolarStatus({
+          state: payload.metadata.stale ? 'stale' : 'live',
+          label: `${payload.metadata.provider} · ${valid}${payload.metadata.stale ? ' · cached' : ''}`,
+        });
+      } catch {
+        if (!disposed) setLiveSolarStatus({ state: 'error', label: 'Live Africa irradiance temporarily unavailable' });
+      }
+    };
+    void loadLiveSolarAfrica();
+    const liveSolarRefreshTimer = window.setInterval(() => {
+      if (!document.hidden) void loadLiveSolarAfrica();
+    }, 20 * 60_000);
 
     const featureCollection = (features: any[]): any => ({ type: 'FeatureCollection', features });
     const pointFeatures = (features: any[]) => featureCollection(features.map(feature => ({
@@ -551,7 +682,7 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
 
         mapLayersRef.current = {
           annualWind: windResource,
-          solarRadiance,
+          solarRadiance: solarLayers,
           liveWind: liveWindLayer,
           mastWind: mastWindLayer,
           regions: regionLayer,
@@ -591,44 +722,54 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
           setSelection({
             label: 'POINT SOLAR ANALYSIS',
             title: coordinateKey,
-            note: 'Retrieving the location name and Global Solar Atlas resource values…',
+            note: 'Retrieving live Africa irradiance, location and Zimbabwe resource detail…',
             rows: [['Coordinates', `${point.lat.toFixed(5)}, ${point.lng.toFixed(5)}`]],
             latitude: point.lat,
             longitude: point.lng,
           });
 
-          const [solarResult, locationResult] = await Promise.allSettled([
+          const [solarResult, liveResult, locationResult] = await Promise.allSettled([
             json<SolarResourceResponse>(`/api/environment/solar-resource?lat=${point.lat.toFixed(5)}&lon=${point.lng.toFixed(5)}`),
+            json<LiveSolarPointResponse>(`/api/environment/solar-live?lat=${point.lat.toFixed(5)}&lon=${point.lng.toFixed(5)}`),
             json<OsmLocation>(`/api/environment/location?lat=${point.lat.toFixed(5)}&lon=${point.lng.toFixed(5)}`),
           ]);
           if (disposed || inspectionId !== inspectionSequence) return;
 
           const resource = solarResult.status === 'fulfilled' ? solarResult.value : null;
+          const live = liveResult.status === 'fulfilled' ? liveResult.value : null;
           const location = locationResult.status === 'fulfilled' ? locationResult.value : null;
           const locationTitle = location?.name || (resource?.district ? `${resource.district} District` : coordinateKey);
           if (analysisPoint?.equals(point)) showAnalysisPopup(point, solarAnalysisPopup(locationTitle, point, resource, false));
 
+          const liveRows: Array<[string, string]> = live ? [
+            ['Live GHI', live.ghi_w_m2 == null ? 'Not available' : `${live.ghi_w_m2.toFixed(0)} W/m²`],
+            ['Live DNI', live.dni_w_m2 == null ? 'Not available' : `${live.dni_w_m2.toFixed(0)} W/m²`],
+            ['Live DHI', live.dhi_w_m2 == null ? 'Not available' : `${live.dhi_w_m2.toFixed(0)} W/m²`],
+            ['Live solar state', live.is_day ? 'Daylight' : 'Night'],
+            ['Live observation', live.observed_at ? `${live.observed_at} UTC` : live.period],
+          ] : [['Live Africa irradiance', 'Temporarily unavailable']];
+          const atlasRows: Array<[string, string]> = resource ? [
+            ['Atlas GHI', `${resource.ghi_kwh_m2_day.toFixed(3)} kWh/m²/day`],
+            ['Atlas DNI', `${resource.dni_kwh_m2_day.toFixed(3)} kWh/m²/day`],
+            ['PVOUT', `${resource.pvout_kwh_kwp_day.toFixed(3)} kWh/kWp/day`],
+            ['ZESA region', resource.region || 'Not available'],
+            ['ZESA district', resource.district || 'Not available'],
+            ['Atlas dataset', `${resource.source} · ${resource.period}`],
+          ] : [];
+
           setSelection({
             label: 'POINT SOLAR ANALYSIS',
             title: locationTitle,
-            note: resource
-              ? 'Long-term average daily solar resource from the latest Zimbabwe country dataset currently published by the Global Solar Atlas.'
-              : 'Solar resource values are unavailable at this location. Select a point inside Zimbabwe.',
-            rows: resource ? [
-              ['Location name', locationTitle],
-              ['Coordinates', `${resource.latitude.toFixed(5)}, ${resource.longitude.toFixed(5)}`],
-              ['GHI', `${resource.ghi_kwh_m2_day.toFixed(3)} kWh/m²/day`],
-              ['DNI', `${resource.dni_kwh_m2_day.toFixed(3)} kWh/m²/day`],
-              ['PVOUT', `${resource.pvout_kwh_kwp_day.toFixed(3)} kWh/kWp/day`],
-              ['ZESA region', resource.region || 'Not available'],
-              ['ZESA district', resource.district || 'Not available'],
-              ['Dataset', `${resource.source} · ${resource.period}`],
-              ['Source file updated', resource.source_last_modified.slice(0, 10)],
-              ['Local copy downloaded', resource.downloaded_at],
-            ] : [
+            note: live
+              ? resource
+                ? 'Current Africa irradiance from Open-Meteo with detailed long-term Zimbabwe solar resource context.'
+                : 'Current Africa irradiance from Open-Meteo. Long-term Zimbabwe detail is available inside Zimbabwe.'
+              : 'Solar irradiance is temporarily unavailable at this location.',
+            rows: [
               ['Location name', locationTitle],
               ['Coordinates', `${point.lat.toFixed(5)}, ${point.lng.toFixed(5)}`],
-              ['Solar resource', 'Not available'],
+              ...liveRows,
+              ...atlasRows,
             ],
             latitude: point.lat,
             longitude: point.lng,
@@ -782,6 +923,7 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
     initialise();
     return () => {
       disposed = true;
+      window.clearInterval(liveSolarRefreshTimer);
       window.removeEventListener('resize', positionAnalysisPopup);
       closeAnalysisPopup();
       windLayerRef.current = null;
@@ -838,7 +980,7 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
 
   return <main className="content environment-host">
     <div className="environment-heading">
-      <div><p className="eyebrow">WIND, SOLAR &amp; GRID INTELLIGENCE</p><h1>Zimbabwe Wind Map</h1><p>Wind remains the default view. Turn on solar radiance to inspect GHI, DNI and PVOUT at any Zimbabwe location.</p></div>
+      <div><p className="eyebrow">WIND, SOLAR &amp; GRID INTELLIGENCE</p><h1>Zimbabwe Wind Map</h1><p>Wind remains the default view. Solar adds live irradiance across Africa with detailed GHI, DNI and PVOUT context over Zimbabwe.</p></div>
       <div className="environment-source-links"><a href="https://globalatlas.irena.org/" target="_blank" rel="noreferrer">IRENA Wind Atlas ↗</a><a href="https://globalsolaratlas.info/download/zimbabwe" target="_blank" rel="noreferrer">Global Solar Atlas ↗</a></div>
     </div>
 
@@ -853,7 +995,7 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
     <section className="environment-workspace">
       <div className="environment-map-panel">
         <header>
-          <div><p className="eyebrow">INTERACTIVE NATIONAL VIEW</p><h2>Wind resource, optional solar radiance and grid connection context</h2></div>
+          <div><p className="eyebrow">INTERACTIVE REGIONAL VIEW</p><h2>Africa-wide wind and live solar irradiance with Zimbabwe grid context</h2></div>
           <div className="environment-map-actions">
             <button type="button" onClick={() => leafletMapRef.current && focusZimbabwe(leafletMapRef.current)}>Reset Zimbabwe view</button>
           </div>
@@ -867,6 +1009,12 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
           <label className="environment-opacity"><span>Annual wind opacity</span><input type="range" min="20" max="90" value={opacity} onChange={event => changeOpacity(Number(event.target.value))}/><b>{opacity}%</b></label>
           <div className="environment-layer-list">{layerLabels.map(item => <label key={item.key}><input type="checkbox" checked={layerVisibility[item.key]} onChange={event => setLayer(item.key, event.target.checked)}/><i className={`symbol ${item.className}`}/><span>{item.label}</span></label>)}</div>
         </section>
+
+        {layerVisibility.solarRadiance && <section className="environment-solar-map-preview" aria-label="Zimbabwe solar irradiance map">
+          <img src="/gis/zimbabwe-solar-irradiance-seamless-v2.png" alt="Zimbabwe solar irradiance map without borders, labels or legend"/>
+          <div className={`environment-live-solar-status ${liveSolarStatus.state}`}><i/><span><b>Live Africa GHI overlay</b><small>{liveSolarStatus.label}</small></span></div>
+          <div className="environment-live-solar-scale" aria-label="Live solar irradiance scale from zero to one thousand watts per square metre"><i/><span><b>0</b><b>250</b><b>500</b><b>750</b><b>1,000 W/m²</b></span></div>
+        </section>}
 
         <section className="environment-inspection-result">
         <p className="eyebrow">{selection.label}</p>
@@ -882,7 +1030,6 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
           <p>IRENA Global Atlas · 100 m above ground</p>
           <div className="wind-gradient" aria-hidden="true"/>
           <div className="wind-gradient-labels"><span>0</span><span>3.75</span><span>7.5</span><span>11.25</span><span>15 m/s</span></div>
-          {layerVisibility.solarRadiance && <div className="environment-solar-legend"><h3>Solar radiance · GHI</h3><p>Global Solar Atlas 2.0 · long-term average daily totals</p><div className="solar-gradient" aria-hidden="true"/><div className="wind-gradient-labels"><span>4.0</span><span>4.75</span><span>5.5</span><span>6.25</span><span>7.0 kWh/m²/day</span></div></div>}
           <h3 className="live-wind-legend-title">Live wind speed</h3>
           <p>Open-Meteo hourly conditions · 10 m above ground</p>
           <div className="live-wind-bands"><span><i className="low"/>0–4</span><span><i className="moderate"/>4–6</span><span><i className="good"/>6–7.5</span><span><i className="strong"/>7.5+ m/s</span></div>
@@ -890,7 +1037,7 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
 
         <div className="environment-symbols">
           <h3>Map symbols</h3>
-          <span><i className="symbol solar"/>Solar GHI radiance (when enabled)</span>
+          <span><i className="symbol solar"/>Live Africa GHI + Zimbabwe detail</span>
           <span><i className="symbol live-wind"/>Live wind conditions (colour = speed)</span>
           <span><i className="symbol turbine"/>Wind Masts</span>
           <span><i className="symbol station"/>Substation / station</span>
@@ -905,6 +1052,6 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
 
     <div ref={analysisPopupRef} className="environment-analysis-overlay" role="dialog" aria-live="polite" aria-label="Selected point map analysis" hidden/>
 
-    <p className="environment-source-note"><b>Sources:</b> wind uses Open-Meteo, measured Wind Masts and the IRENA/Vortex annual average at 100 m. Solar uses the latest Zimbabwe country raster currently published by Global Solar Atlas 2.0 (World Bank / ESMAP / Solargis): long-term daily GHI, DNI and PVOUT averages. Turn solar off to return point clicks to the default wind analysis.</p>
+    <p className="environment-source-note"><b>Sources:</b> wind uses Open-Meteo, measured Wind Masts and the IRENA/Vortex annual average at 100 m. Solar combines Open-Meteo current shortwave radiation across Africa with the supplied Zimbabwe irradiance detail map and Global Solar Atlas long-term point values. Turn solar off to return point clicks to the default wind analysis.</p>
   </main>;
 }
