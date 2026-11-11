@@ -18,6 +18,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from .identity import authenticate_ec_number
 from .data import turbines, recent_readings, daily_summaries, daily_summaries_for, latest_reported_month, monthly_history, monthly_history_for, DATA_SOURCE, READINGS_BY_TURBINE
+from .day_period import VALID_DAY_PERIODS, filter_readings, normalise_day_period
 from .environment_wind import build_environment_wind_summary
 from .forecasting import build_live_informed_forecast
 from .metrics import calculate_metrics
@@ -26,6 +27,7 @@ from .open_meteo import collect_open_meteo, cached_open_meteo, current_month_per
 from .osm import reverse_osm_location
 from .solar_live import live_solar_africa, live_solar_at
 from .solar_resource import solar_resource_at
+from .system_preferences import VALID_WIND_MEASURES, system_preferences
 
 app = FastAPI(title="Wind Resource Assessment System API")
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"], allow_methods=["*"], allow_headers=["*"])
@@ -70,61 +72,111 @@ def _live_by_turbine():
     return grouped
 
 
+def _active_day_period() -> str:
+    return normalise_day_period(system_preferences.get().get("day_period"))
+
+
 def _live_cache_version() -> str:
     payload = cached_open_meteo(turbines())
     return str(payload.get("collected_at") or payload.get("observed_through") or "cached")
 
 
-def _recent_rows_by_turbine(readings_by_turbine, days: int):
+def _recent_rows_by_turbine(readings_by_turbine, days: int, day_period: str):
     window = timedelta(days=max(1, min(days, 730)))
     result = []
-    for rows in readings_by_turbine.values():
-        if not rows:
+    for source_rows in readings_by_turbine.values():
+        if not source_rows:
             continue
-        latest = datetime.fromisoformat(rows[-1]["timestamp"])
+        latest = datetime.fromisoformat(source_rows[-1]["timestamp"])
         cutoff = latest - window
-        result.extend(row for row in rows if datetime.fromisoformat(row["timestamp"]) >= cutoff)
+        result.extend(
+            row for row in filter_readings(source_rows, day_period)
+            if datetime.fromisoformat(row["timestamp"]) >= cutoff
+        )
     return sorted(result, key=lambda item: (item["timestamp"], item["turbine_id"]))
 
 
-def _readings_for_source(source: str, days: int):
+def _readings_for_source(source: str, days: int, day_period: str):
     if source == "live":
-        return _recent_rows_by_turbine(_live_by_turbine(), days)
-    return recent_readings(days)
+        return _recent_rows_by_turbine(_live_by_turbine(), days, day_period)
+    return recent_readings(days, day_period)
 
 
-def _daily_for_source(source: str, days: int):
+def _daily_for_source(source: str, days: int, day_period: str):
     if source == "live":
-        return daily_summaries_for(_live_by_turbine(), days)
-    return daily_summaries(days)
+        return daily_summaries_for(_live_by_turbine(), days, day_period)
+    return daily_summaries(days, day_period)
 
 
-def _history_for_source(source: str):
+def _history_for_source(source: str, day_period: str):
     if source == "live":
-        return _live_history(_live_cache_version())
-    return monthly_history()
+        return _live_history(_live_cache_version(), day_period)
+    return monthly_history(day_period)
 
 
-@lru_cache(maxsize=4)
-def _live_history(_cache_version: str):
-    return monthly_history_for(_live_rows(), live_stations(turbines()))
+@lru_cache(maxsize=12)
+def _live_history(_cache_version: str, day_period: str):
+    return monthly_history_for(
+        filter_readings(_live_rows(), day_period),
+        live_stations(turbines()),
+    )
 
 
-@lru_cache(maxsize=16)
-def _prediction_for_source(forecast_days: int, source: str, _cache_version: str):
+@lru_cache(maxsize=48)
+def _prediction_for_source(forecast_days: int, source: str, _cache_version: str, day_period: str):
     mast_assets = turbines()
     live_rows_by_turbine = _live_by_turbine()
-    provider_by_turbine = live_forecast_days(mast_assets)
-    rows_by_turbine = live_rows_by_turbine if source == "live" else READINGS_BY_TURBINE
+    provider_by_turbine = live_forecast_days(mast_assets, day_period=day_period)
+    source_rows = live_rows_by_turbine if source == "live" else READINGS_BY_TURBINE
+    rows_by_turbine = {
+        turbine_id: filter_readings(rows, day_period)
+        for turbine_id, rows in source_rows.items()
+    }
+    period_live_rows = {
+        turbine_id: filter_readings(rows, day_period)
+        for turbine_id, rows in live_rows_by_turbine.items()
+    }
     assets = live_stations(mast_assets) if source == "live" else mast_assets
     return build_live_informed_forecast(
         assets,
         rows_by_turbine,
         forecast_days,
         provider_by_turbine,
-        live_rows_by_turbine,
+        period_live_rows,
         "live" if source == "live" else "mast",
     )
+
+
+def _assets_for_source(source: str, day_period: str) -> list[dict]:
+    base_assets = live_stations(turbines()) if source == "live" else turbines()
+    if day_period == "full_day":
+        return base_assets
+    rows_by_asset = defaultdict(list)
+    for reading in _readings_for_source(source, 1, day_period):
+        rows_by_asset[reading["turbine_id"]].append(reading)
+    assets = []
+    for asset in base_assets:
+        rows = rows_by_asset.get(asset["id"], [])
+        if not rows:
+            assets.append(asset)
+            continue
+        summary = calculate_metrics(rows)
+        latest = rows[-1]
+        assets.append({
+            **asset,
+            "average_wind_speed": summary["average_wind_speed"],
+            "wind_speed_stddev": summary["wind_speed_stddev"],
+            "minimum_wind_speed": summary["min_wind_speed"],
+            "maximum_wind_speed": summary["max_wind_speed"],
+            "latest_wind_speed": latest.get("wind_speed", 0.0),
+            "latest_wind_direction": latest.get("wind_direction", 0.0),
+            "latest_temperature": latest.get("temperature", 0.0),
+            "latest_humidity": latest.get("humidity", 0.0),
+            "latest_air_pressure": latest.get("air_pressure", 0.0),
+            "latest_air_density": latest.get("air_density", 0.0),
+            "last_reading_at": latest.get("timestamp", asset.get("last_reading_at")),
+        })
+    return assets
 
 
 async def _refresh_live_cache(force: bool) -> tuple[dict, bool]:
@@ -202,6 +254,9 @@ class AssetStatusUpdate(BaseModel):
     status: str
     reason: str = ""
     occurred_at: Optional[str] = None
+class SystemPreferencesUpdate(BaseModel):
+    wind_measure: Optional[str] = None
+    day_period: Optional[str] = None
 
 def user(token: HTTPAuthorizationCredentials = Depends(security)):
     try: return jwt.decode(token.credentials, SECRET, algorithms=["HS256"])
@@ -214,6 +269,19 @@ async def start_open_meteo_collector():
     asyncio.create_task(_daily_open_meteo_refresh())
 @app.get("/health")
 def health(): return {"status": "healthy", "service": "Wind Resource Assessment System"}
+@app.get("/preferences")
+def get_preferences(current=Depends(user)):
+    return system_preferences.get()
+@app.put("/admin/preferences")
+def update_preferences(payload: SystemPreferencesUpdate, current=Depends(admin)):
+    if payload.wind_measure is not None and payload.wind_measure not in VALID_WIND_MEASURES:
+        raise HTTPException(422, "Unsupported wind measure")
+    if payload.day_period is not None and payload.day_period not in VALID_DAY_PERIODS:
+        raise HTTPException(422, "Unsupported day/night period")
+    changes = payload.model_dump(exclude_none=True)
+    if not changes:
+        raise HTTPException(422, "At least one preference is required")
+    return system_preferences.save(changes)
 @app.post("/auth/login")
 def login(payload: Login):
     identity = authenticate_ec_number(payload.ec_number, payload.password)
@@ -222,7 +290,7 @@ def login(payload: Login):
     return {"token": jwt.encode(claims, SECRET, algorithm="HS256"), "user": {"ec_number": identity.ec_number, "name": identity.name, "role": identity.role}}
 @app.get("/turbines")
 def list_turbines(source: str = "zetdc", current=Depends(user)):
-    assets = live_stations(turbines()) if source == "live" else turbines()
+    assets = _assets_for_source(source, _active_day_period())
     for asset in assets:
         asset["status"] = alert_store.asset_state(asset["id"]) or asset.get("status", "operational")
     return assets
@@ -236,10 +304,10 @@ def live_wind(include_readings: bool = False, current=Depends(user)):
     )
     response = {
         "metadata": {key: payload.get(key) for key in metadata_keys if payload.get(key) is not None},
-        "stations": live_stations(turbines(), payload),
+        "stations": _assets_for_source("live", _active_day_period()),
     }
     if include_readings:
-        response["readings"] = live_readings(turbines(), payload)
+        response["readings"] = filter_readings(live_readings(turbines(), payload), _active_day_period())
     return response
 @app.post("/live-wind/refresh")
 async def refresh_live_wind(current=Depends(user)):
@@ -262,7 +330,8 @@ async def refresh_live_wind(current=Depends(user)):
     }
 @app.get("/metrics")
 def metrics(source: str = "zetdc", current=Depends(user)):
-    current_readings = _readings_for_source(source, 1)
+    day_period = _active_day_period()
+    current_readings = _readings_for_source(source, 1, day_period)
     fleet = calculate_metrics(current_readings)
     provinces = []
     for province in sorted(set(t["province"] for t in turbines())):
@@ -275,10 +344,11 @@ def metrics(source: str = "zetdc", current=Depends(user)):
         turbine_ids = [t["id"] for t in turbines() if t["region"] == region]
         rs = [r for r in current_readings if r["turbine_id"] in turbine_ids]
         regions.append({"region": region, "turbines": len(turbine_ids), **calculate_metrics(rs)})
-    return {"fleet": fleet, "regions": regions, "provinces": provinces, "source": DATA_SOURCE, "data_source": _source_meta(source)}
+    return {"fleet": fleet, "regions": regions, "provinces": provinces, "source": DATA_SOURCE, "data_source": _source_meta(source), "day_period": day_period}
 @app.get("/overview-summary")
 def overview_summary(current=Depends(user)):
-    month = latest_reported_month()
+    day_period = _active_day_period()
+    month = latest_reported_month(day_period)
     if not month:
         return {"mast": None, "live": None}
     assets_by_id = {asset["id"]: asset for asset in turbines()}
@@ -295,7 +365,7 @@ def overview_summary(current=Depends(user)):
             "status": asset["status"],
         })
     live_period = current_month_period()
-    live = summarize_province_period(cached_open_meteo(turbines()), **live_period)
+    live = summarize_province_period(cached_open_meteo(turbines()), **live_period, day_period=day_period)
     return {
         "mast": {
             "report_month": month["key"],
@@ -310,23 +380,26 @@ def overview_summary(current=Depends(user)):
             "records": month["records"],
             "reporting_points": month["wind_points"],
             "points": mast_points,
+            "day_period": day_period,
         },
         "live": live,
     }
 @app.get("/readings")
 def get_readings(days: int = 7, source: str = "zetdc", current=Depends(user)):
-    return _readings_for_source(source, days)
+    return _readings_for_source(source, days, _active_day_period())
 @app.get("/analytics/daily")
 def analytics_daily(days: int = 90, source: str = "zetdc", current=Depends(user)):
-    return _daily_for_source(source, days)
+    return _daily_for_source(source, days, _active_day_period())
 @app.get("/history")
 def history(source: str = "zetdc", current=Depends(user)):
-    return {**_history_for_source(source), "data_source": _source_meta(source)}
+    day_period = _active_day_period()
+    return {**_history_for_source(source, day_period), "data_source": _source_meta(source), "day_period": day_period}
 @app.get("/predictions")
 def predictions(days: int = 30, source: str = "zetdc", current=Depends(user)):
     forecast_days = min(max(days, 1), 180)
-    forecast = _prediction_for_source(forecast_days, source, _live_cache_version())
-    return {**forecast, "data_source": _source_meta(source)}
+    day_period = _active_day_period()
+    forecast = _prediction_for_source(forecast_days, source, _live_cache_version(), day_period)
+    return {**forecast, "data_source": _source_meta(source), "day_period": day_period}
 
 @app.get("/environment/wind-resource")
 def environment_wind_resource(lat: float, lon: float, current=Depends(user)):
@@ -411,7 +484,7 @@ def environment_location(lat: float, lon: float, current=Depends(user)):
 def environment_wind_summary(lat: float, lon: float, current=Depends(user)):
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
         raise HTTPException(400, "Coordinates must be valid WGS84 latitude and longitude values")
-    return build_environment_wind_summary(lat, lon)
+    return build_environment_wind_summary(lat, lon, day_period=_active_day_period())
 
 @app.get("/reports")
 def reports(current=Depends(user)): return saved_reports

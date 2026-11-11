@@ -1,6 +1,7 @@
 import './prediction-workspace.css';
 import './prediction-date-controls.css';
 import {getApiData} from './data-client';
+import {convertWind, formatWind, getWindUnit, subscribeWindMeasure} from './wind-measure';
 
 const API = '/api';
 const fmt = (value: number, digits = 1) => new Intl.NumberFormat('en-US', {maximumFractionDigits: digits}).format(value);
@@ -96,6 +97,10 @@ const enhance = async () => {
     workspace.append(host);
   }
   const auth = JSON.parse(localStorage.getItem('zetdc-auth') || '{}');
+  if (host.dataset.scopeStale === 'true') {
+    delete host.dataset.predictionEnhanced;
+    delete host.dataset.scopeStale;
+  }
   if (!auth.t || host.dataset.predictionLoading || host.dataset.predictionEnhanced) return;
   host.dataset.predictionLoading = 'true';
   try {
@@ -146,7 +151,8 @@ const enhance = async () => {
     const rows = () => allRows().slice(0, state.horizon);
     const exportableRows = () => rows().map(row => ({
       date: row.date,
-      wind_speed: row.wind_speed,
+      wind_speed: convertWind(row.wind_speed),
+      wind_speed_unit: getWindUnit(),
       air_density: row.air_density,
     }));
     const exportableValidation = () => Object.fromEntries(
@@ -188,10 +194,10 @@ const enhance = async () => {
     };
 
     const metricMeta = () => ({
-      wind: {label: 'Wind resource', heading: 'WIND RESOURCE', unit: 'm/s', digits: 2},
+      wind: {label: 'Wind resource', heading: 'WIND RESOURCE', unit: getWindUnit(), digits: 2},
       density: {label: 'Air density', heading: 'AIR DENSITY', unit: 'kg/m3', digits: 4},
     }[state.metric]);
-    const metricValue = (row: ForecastRow) => state.metric === 'wind' ? row.wind_speed : row.air_density;
+    const metricValue = (row: ForecastRow) => state.metric === 'wind' ? convertWind(row.wind_speed) : row.air_density;
 
     const openDailyPredictions = (trigger: HTMLButtonElement) => {
       const dailyRows = rows();
@@ -201,7 +207,7 @@ const enhance = async () => {
       modal.setAttribute('role', 'dialog');
       modal.setAttribute('aria-modal', 'true');
       modal.setAttribute('aria-labelledby', 'prediction-daily-title');
-      modal.innerHTML = `<div class="prediction-daily-modal"><header><div><p class="eyebrow">DAY-BY-DAY FORECAST</p><h2 id="prediction-daily-title">${state.horizon}-day predictions</h2><p>${scopeName()} · ${sourceLabel()}</p></div><div class="prediction-daily-actions"><button type="button" data-daily-action="print">Print</button><button type="button" data-daily-action="download">Download CSV</button><button type="button" data-daily-action="export">Export JSON</button><button type="button" class="prediction-daily-close" aria-label="Close daily predictions">×</button></div></header><div class="prediction-daily-context"><span><b>${dailyRows.length}</b> forecast days</span><span>Selected measure: <b>${metricMeta().label}</b></span><span>Model: <b>${modelSummary()}</b></span></div><div class="prediction-daily-table-wrap"><table><thead><tr><th>Day</th><th>Date</th><th>Forecast wind</th><th>Air density</th></tr></thead><tbody>${dailyRows.map((row, index) => `<tr><td><b>Day ${index + 1}</b></td><td><strong>${formatForecastDate(row.date)}</strong><small>${row.date}</small></td><td>${fmt(row.wind_speed, 2)} m/s</td><td>${fmt(row.air_density, 4)} kg/m3</td></tr>`).join('')}</tbody></table></div><footer>${sourceLabel()} · ${activePrediction().model_version}</footer></div>`;
+      modal.innerHTML = `<div class="prediction-daily-modal"><header><div><p class="eyebrow">DAY-BY-DAY FORECAST</p><h2 id="prediction-daily-title">${state.horizon}-day predictions</h2><p>${scopeName()} · ${sourceLabel()}</p></div><div class="prediction-daily-actions"><button type="button" data-daily-action="print">Print</button><button type="button" data-daily-action="download">Download CSV</button><button type="button" data-daily-action="export">Export JSON</button><button type="button" class="prediction-daily-close" aria-label="Close daily predictions">×</button></div></header><div class="prediction-daily-context"><span><b>${dailyRows.length}</b> forecast days</span><span>Selected measure: <b>${metricMeta().label}</b></span><span>Model: <b>${modelSummary()}</b></span></div><div class="prediction-daily-table-wrap"><table><thead><tr><th>Day</th><th>Date</th><th>Forecast wind</th><th>Air density</th></tr></thead><tbody>${dailyRows.map((row, index) => `<tr><td><b>Day ${index + 1}</b></td><td><strong>${formatForecastDate(row.date)}</strong><small>${row.date}</small></td><td>${formatWind(row.wind_speed)}</td><td>${fmt(row.air_density, 4)} kg/m3</td></tr>`).join('')}</tbody></table></div><footer>${sourceLabel()} · ${activePrediction().model_version}</footer></div>`;
       const close = () => {
         modal.remove();
         document.body.classList.remove('prediction-modal-open');
@@ -215,8 +221,8 @@ const enhance = async () => {
       const filename = `daily-predictions-${state.scope}-${state.horizon}-days`;
       modal.querySelector<HTMLButtonElement>('[data-daily-action="print"]')!.onclick = () => window.print();
       modal.querySelector<HTMLButtonElement>('[data-daily-action="download"]')!.onclick = () => {
-        const headings = ['day', 'date', 'scope', 'selected_model', 'forecast_wind_speed_m_s', 'air_density_kg_m3'];
-        const csvRows = dailyRows.map((row, index) => [index + 1, row.date, scopeName(), modelSummary(), row.wind_speed, row.air_density].map(csvCell).join(','));
+        const headings = ['day', 'date', 'scope', 'selected_model', `forecast_wind_speed_${getWindUnit()}`, 'air_density_kg_m3'];
+        const csvRows = dailyRows.map((row, index) => [index + 1, row.date, scopeName(), modelSummary(), convertWind(row.wind_speed), row.air_density].map(csvCell).join(','));
         downloadFile(`\uFEFF${[headings.join(','), ...csvRows].join('\n')}`, 'text/csv;charset=utf-8', `${filename}.csv`);
       };
       modal.querySelector<HTMLButtonElement>('[data-daily-action="export"]')!.onclick = () => {
@@ -258,8 +264,8 @@ const enhance = async () => {
         ['Latest observation', prediction.training.latest_observation],
         ['Forecast start', prediction.training.forecast_start],
       ];
-      const headings = ['Day', 'Date', 'Scope', 'Selected model', 'Forecast wind speed (m/s)', 'Air density (kg/m3)'];
-      const csvRows = rows().map((row, index) => [index + 1, row.date, scopeName(), modelSummary(), row.wind_speed, row.air_density]);
+      const headings = ['Day', 'Date', 'Scope', 'Selected model', `Forecast wind speed (${getWindUnit()})`, 'Air density (kg/m3)'];
+      const csvRows = rows().map((row, index) => [index + 1, row.date, scopeName(), modelSummary(), convertWind(row.wind_speed), row.air_density]);
       const csv = '\uFEFF' + [
         ...metadata.map(row => row.map(csvCell).join(',')),
         '',
@@ -439,11 +445,12 @@ const enhance = async () => {
       });
 
       const backtestValue = selectedModelMae();
-      const backtestUnit = state.metric === 'density' ? 'kg/m3' : 'm/s';
-      const backtestDisplay = backtestValue == null ? 'Not yet validated' : `${fmt(backtestValue, state.metric === 'density' ? 4 : 3)} ${backtestUnit}`;
+      const backtestDisplay = backtestValue == null ? 'Not yet validated' : state.metric === 'density'
+        ? `${fmt(backtestValue, 4)} kg/m3`
+        : formatWind(backtestValue, 3);
 
       host!.classList.remove('loading');
-      host!.innerHTML = `<div class="page-title prediction-heading"><div><p class="eyebrow">VALIDATED ADAPTIVE FORECAST</p><h1>Wind resource predictions</h1><p>${scopeName()} · ${sourceLabel()}</p></div><div class="prediction-action-row"><button type="button" class="prediction-daily" aria-haspopup="dialog">View daily predictions</button><button type="button" class="prediction-save">Save</button><div class="prediction-export-control"><label><span>Export format</span><select class="prediction-export-format"><option value="pdf" ${state.exportFormat === 'pdf' ? 'selected' : ''}>PDF report</option><option value="csv" ${state.exportFormat === 'csv' ? 'selected' : ''}>CSV data</option></select></label><button type="button" class="prediction-export">Export report</button></div></div></div><section class="prediction-disclaimer"><b>MODEL SELECTION: ${modelSummary()}</b><span>${activePrediction().model_basis}. Forecasts use source observations and validation results.</span></section><section class="prediction-controls"><label>Data source<select class="prediction-source"><option value="zetdc" ${state.source === 'zetdc' ? 'selected' : ''}>Wind Masts</option><option value="live" ${state.source === 'live' ? 'selected' : ''}>Live Wind Maps Data</option><option value="difference" ${state.source === 'difference' ? 'selected' : ''}>Live minus Wind Masts</option></select></label><label>Forecast horizon<select class="prediction-horizon"><option value="7" ${state.horizon === 7 ? 'selected' : ''}>7 days</option><option value="30" ${state.horizon === 30 ? 'selected' : ''}>30 days</option><option value="90" ${state.horizon === 90 ? 'selected' : ''}>90 days</option><option value="180" ${state.horizon === 180 ? 'selected' : ''}>Six months</option></select></label><label>Forecast measure<select class="prediction-metric"><option value="wind" ${state.metric === 'wind' ? 'selected' : ''}>Mean wind speed</option><option value="density" ${state.metric === 'density' ? 'selected' : ''}>Air density</option></select></label><label>Wind-point scope<select class="prediction-scope"><option value="fleet">All eight wind points</option>${mastAssets.map(asset => `<option value="${asset.id}" ${state.scope === String(asset.id) ? 'selected' : ''}>${asset.name}</option>`).join('')}</select></label></section><section class="prediction-kpis"><article><div class="prediction-symbol">W</div><div><small>Forecast wind</small><strong>${fmt(wind, 2)} m/s</strong><em>${state.horizon}-day mean</em></div></article><article><div class="prediction-symbol health">ρ</div><div><small>Forecast air density</small><strong>${fmt(density, 4)} kg/m3</strong><em>${state.horizon}-day mean</em></div></article><article><div class="prediction-symbol danger">±</div><div><small>Selected-model MAE</small><strong>${backtestDisplay}</strong><em>${activePrediction().training.daily_site_records} daily site records</em></div></article></section><section class="prediction-panel forecast-panel"><div class="section-heading"><div><p class="eyebrow">${meta.heading} FORECAST</p><h3>${scopeName()}</h3></div><span>Hover a date for forecast values</span></div><div class="forecast-bars">${bars}</div><div class="forecast-hover-card"></div><div class="forecast-scale"><span>${meta.label}</span><b>${windowRows[0]?.date || '—'} to ${windowRows[windowRows.length - 1]?.date || '—'}</b><span>${meta.unit}</span></div></section><section class="table-panel prediction-table"><div class="section-heading"><div><p class="eyebrow">EIGHT-SITE FORECAST REGISTER</p><h3>Forecasts trained and validated per wind point</h3></div><span>Latest observation ${activePrediction().training.latest_observation}</span></div><table><thead><tr><th>Wind point</th><th>Source folder</th><th>Logger</th><th>Selected model</th><th>${state.source === 'live' ? 'Recent live wind' : 'Last measured wind'}</th><th>Forecast wind</th><th>Air density</th></tr></thead><tbody>${pointRows.map(point => `<tr><td>${point.name}</td><td>${point.source_folder}</td><td>${point.source_id}</td><td>${point.forecastModel}</td><td>${fmt(point.average_wind_speed, 2)} m/s</td><td>${fmt(point.forecastWind, 2)} m/s</td><td>${fmt(point.forecastDensity, 4)} kg/m3</td></tr>`).join('')}</tbody></table></section>`;
+      host!.innerHTML = `<div class="page-title prediction-heading"><div><p class="eyebrow">VALIDATED ADAPTIVE FORECAST</p><h1>Wind resource predictions</h1><p>${scopeName()} · ${sourceLabel()}</p></div><div class="prediction-action-row"><button type="button" class="prediction-daily" aria-haspopup="dialog">View daily predictions</button><button type="button" class="prediction-save">Save</button><div class="prediction-export-control"><label><span>Export format</span><select class="prediction-export-format"><option value="pdf" ${state.exportFormat === 'pdf' ? 'selected' : ''}>PDF report</option><option value="csv" ${state.exportFormat === 'csv' ? 'selected' : ''}>CSV data</option></select></label><button type="button" class="prediction-export">Export report</button></div></div></div><section class="prediction-disclaimer"><b>MODEL SELECTION: ${modelSummary()}</b><span>${activePrediction().model_basis}. Forecasts use source observations and validation results.</span></section><section class="prediction-controls"><label>Data source<select class="prediction-source"><option value="zetdc" ${state.source === 'zetdc' ? 'selected' : ''}>Wind Masts</option><option value="live" ${state.source === 'live' ? 'selected' : ''}>Live Wind Maps Data</option><option value="difference" ${state.source === 'difference' ? 'selected' : ''}>Live minus Wind Masts</option></select></label><label>Forecast horizon<select class="prediction-horizon"><option value="7" ${state.horizon === 7 ? 'selected' : ''}>7 days</option><option value="30" ${state.horizon === 30 ? 'selected' : ''}>30 days</option><option value="90" ${state.horizon === 90 ? 'selected' : ''}>90 days</option><option value="180" ${state.horizon === 180 ? 'selected' : ''}>Six months</option></select></label><label>Forecast measure<select class="prediction-metric"><option value="wind" ${state.metric === 'wind' ? 'selected' : ''}>Mean wind speed</option><option value="density" ${state.metric === 'density' ? 'selected' : ''}>Air density</option></select></label><label>Wind-point scope<select class="prediction-scope"><option value="fleet">All eight wind points</option>${mastAssets.map(asset => `<option value="${asset.id}" ${state.scope === String(asset.id) ? 'selected' : ''}>${asset.name}</option>`).join('')}</select></label></section><section class="prediction-kpis"><article><div class="prediction-symbol">W</div><div><small>Forecast wind</small><strong>${formatWind(wind)}</strong><em>${state.horizon}-day mean</em></div></article><article><div class="prediction-symbol health">ρ</div><div><small>Forecast air density</small><strong>${fmt(density, 4)} kg/m3</strong><em>${state.horizon}-day mean</em></div></article><article><div class="prediction-symbol danger">±</div><div><small>Selected-model MAE</small><strong>${backtestDisplay}</strong><em>${activePrediction().training.daily_site_records} daily site records</em></div></article></section><section class="prediction-panel forecast-panel"><div class="section-heading"><div><p class="eyebrow">${meta.heading} FORECAST</p><h3>${scopeName()}</h3></div><span>Hover a date for forecast values</span></div><div class="forecast-bars">${bars}</div><div class="forecast-hover-card"></div><div class="forecast-scale"><span>${meta.label}</span><b>${windowRows[0]?.date || '—'} to ${windowRows[windowRows.length - 1]?.date || '—'}</b><span>${meta.unit}</span></div></section><section class="table-panel prediction-table"><div class="section-heading"><div><p class="eyebrow">EIGHT-SITE FORECAST REGISTER</p><h3>Forecasts trained and validated per wind point</h3></div><span>Latest observation ${activePrediction().training.latest_observation}</span></div><table><thead><tr><th>Wind point</th><th>Source folder</th><th>Logger</th><th>Selected model</th><th>${state.source === 'live' ? 'Recent live wind' : 'Last measured wind'}</th><th>Forecast wind</th><th>Air density</th></tr></thead><tbody>${pointRows.map(point => `<tr><td>${point.name}</td><td>${point.source_folder}</td><td>${point.source_id}</td><td>${point.forecastModel}</td><td>${formatWind(point.average_wind_speed)}</td><td>${formatWind(point.forecastWind)}</td><td>${fmt(point.forecastDensity, 4)} kg/m3</td></tr>`).join('')}</tbody></table></section>`;
       host!.dataset.predictionEnhanced = 'true';
       bind();
       window.dispatchEvent(new Event('zetdc:prediction-ready'));
@@ -474,6 +481,7 @@ const enhance = async () => {
       };
     };
     draw();
+    subscribeWindMeasure(draw);
     void liveDataPromise.then(([prediction, assets]) => {
       if (window.location.pathname !== '/predictions') return;
       livePrediction = prediction;

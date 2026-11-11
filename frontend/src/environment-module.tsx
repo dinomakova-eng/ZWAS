@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import {getApiData, getJsonResource} from './data-client';
+import type {DayPeriod} from './day-night';
+import {convertWind, formatWind, formatWindNumber, formatWindRange, getWindUnit, subscribeWindMeasure} from './wind-measure';
 
 const IRENA_WMS = 'https://irena-ga.azurewebsites.net/geoserver/wms';
 const IRENA_LAYER = 'vortex:M.100.year';
@@ -14,6 +16,8 @@ const focusZimbabwe = (map: L.Map) => {
 
 type EnvironmentModuleProps = {
   token: string;
+  active: boolean;
+  dayPeriod: DayPeriod;
 };
 
 type Turbine = {
@@ -298,7 +302,7 @@ const liveSolarRaster = (payload: LiveSolarAfricaResponse) => {
   return canvas.toDataURL('image/png');
 };
 
-const compactWindValue = (value: number | undefined) => Number.isFinite(Number(value)) ? Number(value).toFixed(2) : '—';
+const compactWindValue = (value: number | undefined) => Number.isFinite(Number(value)) ? formatWindNumber(Number(value)) : '—';
 const compactDayDate = (value: string) => new Intl.DateTimeFormat('en-ZW', { weekday: 'short', day: '2-digit', month: 'short', timeZone: 'UTC' }).format(new Date(`${value}T00:00:00Z`));
 
 const observedDayCell = (stats?: WindDailyStats) => stats
@@ -321,7 +325,7 @@ const forecastDailyRows = (summary: EnvironmentWindSummary) => summary.forecast.
   </div>`).join('');
 
 const windWindowLabel = (stats: WindWindowStats | null) => stats
-  ? `${stats.average.toFixed(2)} avg · ${stats.minimum.toFixed(2)}–${stats.maximum.toFixed(2)} m/s`
+  ? `${formatWindNumber(stats.average)} avg · ${formatWindRange(stats.minimum, stats.maximum)}`
   : 'Not available';
 
 const windAnalysisPopup = (
@@ -345,7 +349,7 @@ const windAnalysisPopup = (
       <span><small>Nearest substation</small><b>${safeText(gridContext.nearestSubstation?.name || 'Not available')}</b>${gridContext.nearestSubstation ? `<em>${distanceLabel(gridContext.nearestSubstation.distance)}</em>` : ''}</span>
       <span><small>Nearest transformer</small><b>${safeText(gridContext.nearestTransformer?.name || 'Not available')}</b>${gridContext.nearestTransformer ? `<em>${distanceLabel(gridContext.nearestTransformer.distance)}</em>` : ''}</span>
     </div>
-    ${summary ? `<div class="environment-wind-daily-layout"><section><div class="environment-wind-section-title"><b>Previous 7 source days</b><span>daily avg · min–max m/s</span></div><div class="environment-observed-table"><div class="environment-observed-row heading"><b>Day</b><span>Live 10 m</span><span>Wind Masts</span></div>${observedDailyRows(summary)}</div></section><section><div class="environment-wind-section-title"><b>Next 7 days</b><span>live forecast · m/s</span></div><div class="environment-forecast-table"><div class="environment-forecast-row heading"><b>Date</b><span>Avg</span><span>Min</span><span>Max</span></div>${forecastDailyRows(summary)}</div></section></div><footer>${safeText(methodLabel)}</footer>` : pending ? '<div class="environment-wind-loading"><i></i><span>Preparing observed and forecast wind…</span></div>' : '<div class="environment-wind-loading unavailable"><span>Seven-day wind analysis is temporarily unavailable.</span></div>'}
+    ${summary ? `<div class="environment-wind-daily-layout"><section><div class="environment-wind-section-title"><b>Previous 7 source days</b><span>daily avg · min–max ${getWindUnit()}</span></div><div class="environment-observed-table"><div class="environment-observed-row heading"><b>Day</b><span>Live 10 m</span><span>Wind Masts</span></div>${observedDailyRows(summary)}</div></section><section><div class="environment-wind-section-title"><b>Next 7 days</b><span>live forecast · ${getWindUnit()}</span></div><div class="environment-forecast-table"><div class="environment-forecast-row heading"><b>Date</b><span>Avg</span><span>Min</span><span>Max</span></div>${forecastDailyRows(summary)}</div></section></div><footer>${safeText(methodLabel)}</footer>` : pending ? '<div class="environment-wind-loading"><i></i><span>Preparing observed and forecast wind…</span></div>' : '<div class="environment-wind-loading unavailable"><span>Seven-day wind analysis is temporarily unavailable.</span></div>'}
   </div>`;
 };
 
@@ -399,7 +403,7 @@ const routeDistance = (point: L.LatLng, feature: any) => {
   return closest;
 };
 
-export function EnvironmentModule({ token }: EnvironmentModuleProps) {
+export function EnvironmentModule({ token, active, dayPeriod }: EnvironmentModuleProps) {
   const mapElementRef = useRef<HTMLDivElement>(null);
   const analysisPopupRef = useRef<HTMLDivElement>(null);
   const leafletMapRef = useRef<L.Map | null>(null);
@@ -407,6 +411,8 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
   const mapLayersRef = useRef<Partial<Record<LayerKey, L.Layer>>>({});
   const queryMarkerRef = useRef<L.CircleMarker | null>(null);
   const solarVisibleRef = useRef(false);
+  const appliedDayPeriodRef = useRef(dayPeriod);
+  const [scopeRevision, setScopeRevision] = useState(0);
   const [summary, setSummary] = useState<MapSummary>(emptySummary);
   const [opacity, setOpacity] = useState(68);
   const [layerVisibility, setLayerVisibility] = useState(initialLayerVisibility);
@@ -420,6 +426,22 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
     rows: [['Default map', 'Wind resource and grid intelligence'], ['Solar filter', 'Available on demand'], ['Map interaction', 'Pan, zoom and inspect']],
   });
 
+  useEffect(() => subscribeWindMeasure(() => {
+    if (analysisPopupRef.current) analysisPopupRef.current.hidden = true;
+    setSelection({
+      label: 'MAP INSPECTOR',
+      title: 'Wind measure updated',
+      note: `Wind values now use ${getWindUnit()}. Select a map point or asset to refresh its analysis.`,
+      rows: [['Wind measure', getWindUnit()], ['Map interaction', 'Pan, zoom and inspect']],
+    });
+  }), []);
+
+  useEffect(() => {
+    if (!active || appliedDayPeriodRef.current === dayPeriod) return;
+    appliedDayPeriodRef.current = dayPeriod;
+    setScopeRevision(revision => revision + 1);
+  }, [active, dayPeriod]);
+
   useEffect(() => {
     if (!mapElementRef.current) return;
 
@@ -428,6 +450,8 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
     let analysisPoint: L.LatLng | null = null;
     let inspectPoint: (point: L.LatLng) => void = () => undefined;
     let gridLoadPromise: Promise<void> | null = null;
+    const windTooltipUpdaters: Array<() => void> = [];
+    const stopWindMeasureUpdates = subscribeWindMeasure(() => windTooltipUpdaters.forEach(update => update()));
 
     const positionAnalysisPopup = () => {
       const popup = analysisPopupRef.current;
@@ -661,7 +685,9 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
             fillOpacity: .88,
             bubblingMouseEvents: false,
           });
-          marker.bindTooltip(`Live · ${station.name} · ${windSpeed.toFixed(2)} m/s`, { direction: 'top' });
+          const updateTooltip = () => marker.setTooltipContent(`Live · ${station.name} · ${formatWind(windSpeed)}`);
+          marker.bindTooltip(`Live · ${station.name} · ${formatWind(windSpeed)}`, { direction: 'top' });
+          windTooltipUpdaters.push(updateTooltip);
           marker.on('click', () => inspectPoint(marker.getLatLng()));
           return marker;
         })).addTo(map);
@@ -673,9 +699,11 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
             iconSize: [34, 52],
             iconAnchor: [17, 45],
           });
-          const wind = Number(turbine.latest_wind_speed || 0).toFixed(2);
+          const wind = Number(turbine.latest_wind_speed || 0);
           const marker = L.marker([turbine.lat, turbine.lon], { icon, pane: 'windSites', title: turbine.name });
-          marker.bindTooltip(`Wind Masts · ${turbine.name} · ${wind} m/s`, { direction: 'top' });
+          const updateTooltip = () => marker.setTooltipContent(`Wind Masts · ${turbine.name} · ${formatWind(wind)}`);
+          marker.bindTooltip(`Wind Masts · ${turbine.name} · ${formatWind(wind)}`, { direction: 'top' });
+          windTooltipUpdaters.push(updateTooltip);
           marker.on('click', () => inspectPoint(marker.getLatLng()));
           return marker;
         })).addTo(map);
@@ -866,7 +894,7 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
                 ['ZESA district', windSummary.point.district || 'Not available'],
               ] as Array<[string, string]> : []),
               ...(Number.isFinite(windSpeed) ? [
-                ['Wind resource', `${windSpeed.toFixed(2)} m/s`],
+                ['Wind resource', formatWind(windSpeed)],
                 ['Screening band', resourceBand(windSpeed)],
               ] as Array<[string, string]> : []),
               ...locationRows,
@@ -924,6 +952,7 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
     return () => {
       disposed = true;
       window.clearInterval(liveSolarRefreshTimer);
+      stopWindMeasureUpdates();
       window.removeEventListener('resize', positionAnalysisPopup);
       closeAnalysisPopup();
       windLayerRef.current = null;
@@ -933,7 +962,7 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
       leafletMapRef.current = null;
       map.remove();
     };
-  }, [token]);
+  }, [token, scopeRevision]);
 
   const changeOpacity = (value: number) => {
     setOpacity(value);
@@ -1000,7 +1029,16 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
             <button type="button" onClick={() => leafletMapRef.current && focusZimbabwe(leafletMapRef.current)}>Reset Zimbabwe view</button>
           </div>
         </header>
-        <div className="environment-map-wrap"><div ref={mapElementRef} className="environment-map" aria-label="Interactive Zimbabwe wind resource and ZESA infrastructure map"/><span className="environment-map-status"><i/>{status}</span></div>
+        <div className="environment-map-wrap">
+          <div ref={mapElementRef} className="environment-map" aria-label="Interactive Zimbabwe wind resource and ZESA infrastructure map"/>
+          {layerVisibility.solarRadiance && <section className="environment-solar-map-key" aria-label="Solar irradiance map key">
+            <header><span>Current solar irradiance</span><b>W/m²</b></header>
+            <p>GHI is sunlight reaching a horizontal surface. Yellow is lower; red is higher.</p>
+            <div className="environment-solar-key-gradient" aria-hidden="true"/>
+            <div className="environment-solar-key-labels"><span>0<br/><small>Low</small></span><span>250</span><span>500</span><span>750</span><span>1,000<br/><small>High</small></span></div>
+          </section>}
+          <span className="environment-map-status"><i/>{status}</span>
+        </div>
       </div>
 
       <aside className="environment-inspector">
@@ -1029,10 +1067,10 @@ export function EnvironmentModule({ token }: EnvironmentModuleProps) {
           <h3>Annual mean wind speed</h3>
           <p>IRENA Global Atlas · 100 m above ground</p>
           <div className="wind-gradient" aria-hidden="true"/>
-          <div className="wind-gradient-labels"><span>0</span><span>3.75</span><span>7.5</span><span>11.25</span><span>15 m/s</span></div>
+          <div className="wind-gradient-labels"><span>{convertWind(0).toLocaleString('en-US', {maximumFractionDigits: 2})}</span><span>{convertWind(3.75).toLocaleString('en-US', {maximumFractionDigits: 2})}</span><span>{convertWind(7.5).toLocaleString('en-US', {maximumFractionDigits: 2})}</span><span>{convertWind(11.25).toLocaleString('en-US', {maximumFractionDigits: 2})}</span><span>{convertWind(15).toLocaleString('en-US', {maximumFractionDigits: 2})} {getWindUnit()}</span></div>
           <h3 className="live-wind-legend-title">Live wind speed</h3>
           <p>Open-Meteo hourly conditions · 10 m above ground</p>
-          <div className="live-wind-bands"><span><i className="low"/>0–4</span><span><i className="moderate"/>4–6</span><span><i className="good"/>6–7.5</span><span><i className="strong"/>7.5+ m/s</span></div>
+          <div className="live-wind-bands"><span><i className="low"/>{convertWind(0).toLocaleString('en-US', {maximumFractionDigits: 2})}–{convertWind(4).toLocaleString('en-US', {maximumFractionDigits: 2})}</span><span><i className="moderate"/>{convertWind(4).toLocaleString('en-US', {maximumFractionDigits: 2})}–{convertWind(6).toLocaleString('en-US', {maximumFractionDigits: 2})}</span><span><i className="good"/>{convertWind(6).toLocaleString('en-US', {maximumFractionDigits: 2})}–{convertWind(7.5).toLocaleString('en-US', {maximumFractionDigits: 2})}</span><span><i className="strong"/>{convertWind(7.5).toLocaleString('en-US', {maximumFractionDigits: 2})}+ {getWindUnit()}</span></div>
         </div>
 
         <div className="environment-symbols">

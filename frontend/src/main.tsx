@@ -44,6 +44,10 @@ import './environment-module.css';
 import {getApiData, getJsonResource, clearApiCache, refreshLiveData} from './data-client';
 import {navigateApp} from './navigation';
 import {EnvironmentModule} from './environment-module';
+import {getDayPeriodName, setDayPeriod, useDayPeriod, type DayPeriod} from './day-night';
+import {convertWind, formatWind, formatWindNumber, formatWindRange, getWindUnit, setWindMeasure, subscribeWindMeasure, useWindMeasure, type WindMeasure} from './wind-measure';
+let refreshFleetMapWindUnits = () => undefined;
+subscribeWindMeasure(() => refreshFleetMapWindUnits());
 const initOsmFleetMap = async (initialTurbines?: any[]) => {
     const target = document.querySelector<HTMLElement>('.zimbabwe:not([data-osm-map])');
     if (!target)
@@ -58,6 +62,10 @@ const initOsmFleetMap = async (initialTurbines?: any[]) => {
         initialTurbines ? Promise.resolve(initialTurbines) : getApiData<any[]>('/turbines', t),
     ]);
     target.innerHTML = '';
+    const popupUpdaters: Array<() => void> = [];
+    refreshFleetMapWindUnits = () => {
+        if (document.contains(target)) popupUpdaters.forEach(update => update());
+    };
     const map = L.map(target, {
         zoomControl: false,
         attributionControl: true,
@@ -248,12 +256,11 @@ const initOsmFleetMap = async (initialTurbines?: any[]) => {
         updateGridControl();
     };
     turbines.forEach((asset: any) => {
-        const wind = Number(asset.average_wind_speed || 0).toFixed(2);
-        const stddev = Number(asset.wind_speed_stddev || 0).toFixed(2);
         const direction = Number(asset.latest_wind_direction || 0).toFixed(0);
         const icon = L.divIcon({ className: 'osm-turbine-marker', html: '<img src="/turbine-marker.svg" alt=""/>', iconSize: [34, 52], iconAnchor: [17, 45] });
-        const basePopup = `<strong>${asset.name}</strong><br/>${asset.region}<br/>District: <b>${asset.district}</b><br/>Measured wind: <b>${wind} m/s</b><br/>Wind variability: <b>${stddev} m/s σ</b><br/>Wind direction: <b>${direction}°</b><br/>Logger: <b>${asset.source_id}</b><br/><a href="/turbines/${asset.id}">Open Wind Point</a>`;
-        const marker = L.marker([asset.lat, asset.lon], { icon }).addTo(map).bindPopup(basePopup, { autoPan: true, offset: [0, -8] });
+        const basePopup = () => `<strong>${asset.name}</strong><br/>${asset.region}<br/>District: <b>${asset.district}</b><br/>Measured wind: <b>${formatWind(asset.average_wind_speed || 0)}</b><br/>Wind variability: <b>${formatWind(asset.wind_speed_stddev || 0)} σ</b><br/>Wind direction: <b>${direction}°</b><br/>Logger: <b>${asset.source_id}</b><br/><a href="/turbines/${asset.id}">Open Wind Point</a>`;
+        const marker = L.marker([asset.lat, asset.lon], { icon }).addTo(map).bindPopup(basePopup(), { autoPan: true, offset: [0, -8] });
+        popupUpdaters.push(() => marker.setPopupContent(basePopup()));
         const hoverPopup = bindHoverPopup(marker);
         marker.on('click', async () => {
             if (!gridEnabled) {
@@ -262,7 +269,7 @@ const initOsmFleetMap = async (initialTurbines?: any[]) => {
                 gridEnabled = true;
                 updateGridControl();
             }
-            marker.setPopupContent(basePopup + await nearestSummary(asset));
+            marker.setPopupContent(basePopup() + await nearestSummary(asset));
             if (hoverPopup.isActive()) marker.openPopup();
         });
     });
@@ -270,20 +277,17 @@ const initOsmFleetMap = async (initialTurbines?: any[]) => {
     void getApiData<any>('/live-wind', t).then(live => {
         if (!document.contains(target)) return;
         (live?.stations || []).forEach((asset: any) => {
-            const wind = Number(asset.latest_wind_speed || 0).toFixed(2);
-            const stddev = Number(asset.wind_speed_stddev || 0).toFixed(2);
             const density = Number(asset.latest_air_density || 0).toFixed(4);
             const direction = Number(asset.latest_wind_direction || 0).toFixed(0);
+            const popup = () => `<strong>${asset.name}</strong><br/>Live Wind Maps Data<br/>Open-Meteo wind: <b>${formatWind(asset.latest_wind_speed || 0)}</b><br/>Daily wind variability: <b>${formatWind(asset.wind_speed_stddev || 0)} σ</b><br/>Wind direction: <b>${direction}°</b><br/>Air density: <b>${density} kg/m3</b><br/>Updated: <b>${String(asset.last_reading_at).slice(0, 16)}</b>`;
             const marker = L.circleMarker([asset.lat, asset.lon], {
                 radius: 8,
                 color: '#d49e16',
                 weight: 2,
                 fillColor: '#fff3cd',
                 fillOpacity: .9,
-            }).addTo(map).bindPopup(
-                `<strong>${asset.name}</strong><br/>Live Wind Maps Data<br/>Open-Meteo wind: <b>${wind} m/s</b><br/>Daily wind variability: <b>${stddev} m/s σ</b><br/>Wind direction: <b>${direction}°</b><br/>Air density: <b>${density} kg/m3</b><br/>Updated: <b>${String(asset.last_reading_at).slice(0, 16)}</b>`,
-                { autoPan: true, offset: [0, -8] },
-            );
+            }).addTo(map).bindPopup(popup(), { autoPan: true, offset: [0, -8] });
+            popupUpdaters.push(() => marker.setPopupContent(popup()));
             bindHoverPopup(marker);
         });
     }).catch(() => undefined);
@@ -388,7 +392,9 @@ const workspaceDataByPath: Record<string, string[]> = {
     '/reports/compare': ['/turbines', '/analytics/daily?days=90', '/analytics/daily?days=90&source=live'],
     '/predictions': ['/predictions?days=180', '/turbines', '/predictions?days=180&source=live', '/turbines?source=live'],
     '/history': ['/history', '/history?source=live'],
-    '/admin': ['/metrics', '/turbines', '/admin/users', '/predictions?days=180', '/admin/alert-recipients', '/admin/alert-workgroups', '/admin/push-subscriptions', '/admin/alerts/status', '/admin/alerts/deliveries?limit=20'],
+    // Admin Console loads the selected tab only; eager prefetching every admin
+    // endpoint made opening settings wait on forecasts and notification data.
+    '/admin': [],
 };
 
 const workspaceResourcesByPath: Record<string, string[]> = {
@@ -421,12 +427,22 @@ function Layout({ user, token, onLogout }: {
     onLogout: () => void;
 }) {
     const location = useLocation();
+    useWindMeasure();
+    const dayPeriod = useDayPeriod();
     const [liveRevision, setLiveRevision] = useState(0);
     const [liveRefreshState, setLiveRefreshState] = useState<'refreshing' | 'current' | 'error'>('refreshing');
     const [visitedWorkspaces, setVisitedWorkspaces] = useState<Set<string>>(() => new Set(
         persistentWorkspacePaths.has(location.pathname) ? [location.pathname] : [],
     ));
     const compactPageHeader = location.pathname.startsWith('/reports') || location.pathname === '/predictions' || location.pathname === '/environment';
+    useEffect(() => {
+        getApiData<{wind_measure: WindMeasure; day_period: DayPeriod}>('/preferences', token, 60_000)
+            .then(preferences => {
+                setWindMeasure(preferences.wind_measure);
+                setDayPeriod(preferences.day_period);
+            })
+            .catch(() => undefined);
+    }, [token]);
     useEffect(() => {
         const started = () => setLiveRefreshState('refreshing');
         const refreshed = (event: Event) => {
@@ -489,37 +505,40 @@ function Layout({ user, token, onLogout }: {
         : liveRefreshState === 'error' ? 'CACHED LIVE DATA' : 'LIVE DATA CURRENT';
     return <div className="shell"><aside><div className="logo"><AnimatedTurbineMark/><b>Wind Resource</b><small>ASSESSMENT SYSTEM</small></div><nav>
     <NavLink to="/" {...warmNavigation('/')}><LayoutDashboard /> Overview</NavLink><NavLink to="/environment" {...warmNavigation('/environment')}><MapPin /> Wind Map</NavLink><NavLink to="/reports" {...warmNavigation('/reports')}><BarChart3 /> Reports</NavLink><NavLink to="/predictions" {...warmNavigation('/predictions')}><Sparkles /> Predictions</NavLink><NavLink to="/history" {...warmNavigation('/history')}><HistoryIcon /> History</NavLink>{user.role === 'admin' && <NavLink to="/admin" {...warmNavigation('/admin')}><Settings /> Administration</NavLink>}
-  </nav><div className="sidebar-foot"><div className="user-avatar">{user.name.split(' ').map(x => x[0]).join('')}</div><div><strong>{user.name}</strong><small>{user.role} · {user.ec_number}</small></div><button aria-label="Sign out" title="Sign out" onClick={onLogout}><LogOut size={18}/></button></div></aside><section className={`workspace${compactPageHeader ? ' compact-page-header' : ''}`}><header><div><p className="eyebrow">NATIONAL RENEWABLES OPERATIONS</p><h2>Wind Resource Assessment System</h2></div><div className={`live ${liveRefreshState}`}><i /> {liveStatus} <span>8 WIND POINTS</span></div></header>
-    {shouldMountWorkspace('/') && <div style={workspaceVisibility('/')}><Dashboard token={token} liveRevision={liveRevision}/></div>}
-    {shouldMountWorkspace('/environment') && <div style={workspaceVisibility('/environment')}><EnvironmentModule token={token}/></div>}
+  </nav><div className="sidebar-foot"><div className="user-avatar">{user.name.split(' ').map(x => x[0]).join('')}</div><div><strong>{user.name}</strong><small>{user.role} · {user.ec_number}</small></div><button aria-label="Sign out" title="Sign out" onClick={onLogout}><LogOut size={18}/></button></div></aside><section className={`workspace${compactPageHeader ? ' compact-page-header' : ''}`}><header><div><p className="eyebrow">NATIONAL RENEWABLES OPERATIONS</p><h2>Wind Resource Assessment System</h2></div><div className={`live ${liveRefreshState}`}><i /> {liveStatus} <span>8 WIND POINTS</span><span>{getDayPeriodName().toUpperCase()}</span></div></header>
+    {shouldMountWorkspace('/') && <div style={workspaceVisibility('/')}><Dashboard token={token} liveRevision={liveRevision} active={location.pathname === '/'}/></div>}
+    {shouldMountWorkspace('/environment') && <div style={workspaceVisibility('/environment')}><EnvironmentModule token={token} active={location.pathname === '/environment'} dayPeriod={dayPeriod}/></div>}
     {shouldMountWorkspace('/reports') && <div style={workspaceVisibility('/reports')}><ReportsWorkspace /></div>}
     {shouldMountWorkspace('/reports/analytics') && <div style={workspaceVisibility('/reports/analytics')}><Analytics /></div>}
     {shouldMountWorkspace('/reports/compare') && <div style={workspaceVisibility('/reports/compare')}><Compare /></div>}
     {shouldMountWorkspace('/predictions') && <div style={workspaceVisibility('/predictions')}><PredictionsWorkspace /></div>}
-    {shouldMountWorkspace('/history') && <div style={workspaceVisibility('/history')}><HistoryWorkspace token={token} liveRevision={liveRevision}/></div>}
+    {shouldMountWorkspace('/history') && <div style={workspaceVisibility('/history')}><HistoryWorkspace token={token} liveRevision={liveRevision} active={location.pathname === '/history'}/></div>}
     {user.role === 'admin' && shouldMountWorkspace('/admin') && <div style={workspaceVisibility('/admin')}><Admin token={token}/></div>}
     <Routes>
     <Route path="/" element={null}/><Route path="/environment" element={null}/><Route path="/summary/:focus" element={<SummaryDetail token={token} liveRevision={liveRevision}/>}/><Route path="/turbines/:id" element={<TurbineDetail token={token}/>}/><Route path="/reports" element={null}/><Route path="/reports/analytics" element={null}/><Route path="/reports/compare" element={null}/><Route path="/predictions" element={null}/><Route path="/history" element={null}/><Route path="/admin" element={user.role === 'admin' ? null : <Navigate to="/"/>}/>
   </Routes></section></div>;
 }
-function Dashboard({ token, liveRevision }: {
+function Dashboard({ token, liveRevision, active }: {
     token: string;
     liveRevision: number;
+    active: boolean;
 }) {
+    const dayPeriod = useDayPeriod();
     const [data, setData] = useState<any>();
     const [selected, setSelected] = useState<any>();
 
     useEffect(() => {
-        let active = true;
+        if (!active) return;
+        let alive = true;
         Promise.all([fetchApi('/turbines', token), fetchApi('/metrics', token), fetchApi('/overview-summary', token)])
-            .then(([t, m, overview]) => { if (active) setData({ t, m, overview }); });
+            .then(([t, m, overview]) => { if (alive) setData({ t, m, overview }); });
         const refresh = window.setInterval(() => {
             getApiData<any>('/overview-summary', token, 0)
-                .then(overview => { if (active) setData((current: any) => current ? { ...current, overview } : current); })
+                .then(overview => { if (alive) setData((current: any) => current ? { ...current, overview } : current); })
                 .catch(() => undefined);
         }, 60 * 60 * 1000);
-        return () => { active = false; window.clearInterval(refresh); };
-    }, [token, liveRevision]);
+        return () => { alive = false; window.clearInterval(refresh); };
+    }, [token, liveRevision, dayPeriod, active]);
 
     useEffect(() => {
         if (!data) return;
@@ -536,27 +555,27 @@ function Dashboard({ token, liveRevision }: {
     const liveMonthLabel = formatReportMonth(liveMonth?.report_month);
     const stats = [
         { label: 'Total wind points', value: String(data.t.length), note: 'active measurement sites', focus: 'fleet', icon: <Activity /> },
-        { label: 'Fleet wind speed', value: `${Number(mastMonth?.average_wind_speed || 0).toFixed(2)} m/s`, note: `${mastMonthLabel} reported-month average`, focus: 'wind', icon: <Wind /> },
+        { label: 'Fleet wind speed', value: formatWind(mastMonth?.average_wind_speed || 0), note: `${mastMonthLabel} reported-month average`, focus: 'wind', icon: <Wind /> },
         { label: 'Data availability', value: `${fleet.uptime}%`, note: 'valid logger samples', focus: 'availability', icon: <Activity /> },
-        { label: 'Live wind speed', value: liveMonth?.available ? `${Number(liveMonth.average_wind_speed).toFixed(2)} m/s` : 'Awaiting data', note: liveMonth?.available ? `${liveMonthLabel} month-to-date · daily refresh` : `${liveMonthLabel} · refreshes when online`, focus: 'live-wind', icon: <Wind /> },
+        { label: 'Live wind speed', value: liveMonth?.available ? formatWind(liveMonth.average_wind_speed) : 'Awaiting data', note: liveMonth?.available ? `${liveMonthLabel} month-to-date · daily refresh` : `${liveMonthLabel} · refreshes when online`, focus: 'live-wind', icon: <Wind /> },
     ];
     const turbineMetrics = (t: any) => ({
-        wind: Number(t.average_wind_speed || 0).toFixed(2),
-        stddev: Number(t.wind_speed_stddev || 0).toFixed(2),
-        range: `${Number(t.minimum_wind_speed || 0).toFixed(2)}–${Number(t.maximum_wind_speed || 0).toFixed(2)}`,
+        wind: formatWind(t.average_wind_speed || 0),
+        stddev: formatWind(t.wind_speed_stddev || 0),
+        range: formatWindRange(t.minimum_wind_speed || 0, t.maximum_wind_speed || 0),
         direction: Number(t.latest_wind_direction || 0).toFixed(0),
     });
     const siteComparison = data.t.map((site: any) => ({
         site: site.name,
-        wind: Number(Number(site.average_wind_speed || 0).toFixed(2)),
+        wind: convertWind(site.average_wind_speed || 0),
     }));
 
     return <main className="content dashboard-content">
         <div className="stats dashboard-summary-cards">{stats.map((stat, i) => <article key={stat.label} role="button" tabIndex={0} aria-label={`View ${stat.label} details`} onClick={() => navigateApp('/summary/' + stat.focus)} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') navigateApp('/summary/' + stat.focus); }}><span className={'stat-icon s' + i}>{stat.icon}</span><div><small>{stat.label}</small><strong>{stat.value}</strong><em>{stat.note}</em></div></article>)}</div>
         <div className="section-heading"><div><p className="eyebrow">GEOGRAPHIC VIEW</p><h3>Wind Points</h3></div><span className="legend"><i /> Reporting <i className="amber"/> Review</span></div>
-        <div className="map-layout fleet-map-layout"><div className="map fleet-map"><div className="zimbabwe fleet-map-canvas"><span>Zimbabwe</span>{data.t.map((t: any) => { const metric = turbineMetrics(t); return <button key={t.id} className={'pin ' + (t.status === 'maintenance' ? 'maintenance' : '')} style={{ left: `${20 + (t.lon - 27) * 8}%`, top: `${24 + (-t.lat - 16) * 7}%` }} onMouseEnter={() => setSelected(t)} onFocus={() => setSelected(t)} onClick={() => setSelected(t)} aria-label={`View ${t.name}`}><img src="/turbine-marker.svg" alt=""/><span className="asset-tooltip"><strong>{t.name}</strong><span>{t.region} · {t.district}</span><span>Measured wind <b>{metric.wind} m/s</b></span><span>Wind std. dev. <b>{metric.stddev} m/s</b></span><span>Wind range <b>{metric.range} m/s</b></span><span>Direction <b>{metric.direction}°</b></span><span>Latest record <b>{t.last_reading_at.slice(0, 10)}</b></span></span></button>; })}</div><div className="map-note">Select a wind point for its measured telemetry</div></div><aside className="province-panel">{selected ? (() => { const metric = turbineMetrics(selected); return <><p className="eyebrow">SELECTED WIND POINT</p><h3>{selected.name}</h3><p>{selected.region} · {selected.district} District</p><div className="detail-grid"><span>Logger status<b className={selected.status}>{selected.status}</b></span><span>Average wind<b>{metric.wind} m/s</b></span><span>Wind std. dev.<b>{metric.stddev} m/s</b></span><span>Wind range<b>{metric.range} m/s</b></span><span>Wind direction<b>{metric.direction}°</b></span><span>Logger<b>{selected.source_id}</b></span></div></>; })() : <><p className="eyebrow">REGIONAL STATUS</p><h3>Regions</h3><p>Points use measured mast telemetry.</p><div className="province-list">{data.m.regions.slice(0, 5).map((item: any) => <div key={item.region}><span>{item.region}</span><b>{item.average_wind_speed} m/s</b></div>)}</div></>}</aside></div>
-        <div className="section-heading"><div><p className="eyebrow">SITE COMPARISON</p><h3>Average measured wind speed by site</h3></div><span>All {siteComparison.length} available sites · m/s</span></div>
-        <div className="chart-panel"><ResponsiveContainer width="100%" height={230}><BarChart data={siteComparison} margin={{ top: 8, right: 12, left: 0, bottom: 4 }}><CartesianGrid stroke="#e8ece8" vertical={false}/><XAxis dataKey="site" tick={{ fontSize: 11 }}/><YAxis tick={{ fontSize: 11 }} unit=" m/s"/><Tooltip formatter={(value: number) => [`${value.toFixed(2)} m/s`, 'Average measured wind']}/><Bar dataKey="wind" name="Average measured wind" fill="#087fc3" radius={[5, 5, 0, 0]}/></BarChart></ResponsiveContainer></div>
+        <div className="map-layout fleet-map-layout"><div className="map fleet-map"><div className="zimbabwe fleet-map-canvas"><span>Zimbabwe</span>{data.t.map((t: any) => { const metric = turbineMetrics(t); return <button key={t.id} className={'pin ' + (t.status === 'maintenance' ? 'maintenance' : '')} style={{ left: `${20 + (t.lon - 27) * 8}%`, top: `${24 + (-t.lat - 16) * 7}%` }} onMouseEnter={() => setSelected(t)} onFocus={() => setSelected(t)} onClick={() => setSelected(t)} aria-label={`View ${t.name}`}><img src="/turbine-marker.svg" alt=""/><span className="asset-tooltip"><strong>{t.name}</strong><span>{t.region} · {t.district}</span><span>Measured wind <b>{metric.wind}</b></span><span>Wind std. dev. <b>{metric.stddev}</b></span><span>Wind range <b>{metric.range}</b></span><span>Direction <b>{metric.direction}°</b></span><span>Latest record <b>{t.last_reading_at.slice(0, 10)}</b></span></span></button>; })}</div><div className="map-note">Select a wind point for its measured telemetry</div></div><aside className="province-panel">{selected ? (() => { const metric = turbineMetrics(selected); return <><p className="eyebrow">SELECTED WIND POINT</p><h3>{selected.name}</h3><p>{selected.region} · {selected.district} District</p><div className="detail-grid"><span>Logger status<b className={selected.status}>{selected.status}</b></span><span>Average wind<b>{metric.wind}</b></span><span>Wind std. dev.<b>{metric.stddev}</b></span><span>Wind range<b>{metric.range}</b></span><span>Wind direction<b>{metric.direction}°</b></span><span>Logger<b>{selected.source_id}</b></span></div></>; })() : <><p className="eyebrow">REGIONAL STATUS</p><h3>Regions</h3><p>Points use measured mast telemetry.</p><div className="province-list">{data.m.regions.slice(0, 5).map((item: any) => <div key={item.region}><span>{item.region}</span><b>{formatWind(item.average_wind_speed)}</b></div>)}</div></>}</aside></div>
+        <div className="section-heading"><div><p className="eyebrow">SITE COMPARISON</p><h3>Average measured wind speed by site</h3></div><span>All {siteComparison.length} available sites · {getWindUnit()}</span></div>
+        <div className="chart-panel"><ResponsiveContainer width="100%" height={230}><BarChart data={siteComparison} margin={{ top: 8, right: 12, left: 0, bottom: 4 }}><CartesianGrid stroke="#e8ece8" vertical={false}/><XAxis dataKey="site" tick={{ fontSize: 11 }}/><YAxis tick={{ fontSize: 11 }} unit={` ${getWindUnit()}`}/><Tooltip formatter={(value: number) => [`${Number(value).toFixed(2)} ${getWindUnit()}`, 'Average measured wind']}/><Bar dataKey="wind" name="Average measured wind" fill="#087fc3" radius={[5, 5, 0, 0]}/></BarChart></ResponsiveContainer></div>
     </main>;
 }
 type WindPointPhotoSet = {
@@ -669,6 +688,7 @@ function WindPointPhoto({ asset }: { asset: any }) {
 function TurbineDetail({ token }: {
     token: string;
 }) {
+    const dayPeriod = useDayPeriod();
     const { id } = useParams();
     const [asset, setAsset] = useState<any>();
     const [rows, setRows] = useState<any[]>([]);
@@ -679,7 +699,7 @@ function TurbineDetail({ token }: {
             setAsset(t.find((item: any) => item.id === Number(id)));
             setRows(r.filter((item: any) => item.turbine_id === Number(id)));
         });
-    }, [id, token]);
+    }, [id, token, dayPeriod]);
 
     if (!asset) return <Loading />;
     const metric = weeklyMetricOptions.find(item => item.key === metricKey) || weeklyMetricOptions[0];
@@ -687,10 +707,13 @@ function TurbineDetail({ token }: {
     const avg = measuredRecords ? rows.reduce((sum, row) => sum + Number(row.wind_speed || 0) * Number(row.records || 0), 0) / measuredRecords : 0;
     const minimum = Math.min(...rows.map(row => Number(row.wind_speed_min ?? row.wind_speed ?? 0)));
     const maximum = Math.max(...rows.map(row => Number(row.wind_speed_max ?? row.wind_speed ?? 0)));
+    const metricIsWind = metric.key.startsWith('wind_speed');
+    const metricUnit = metricIsWind ? getWindUnit() : metric.unit;
+    const chartRows = rows.map(row => ({...row, displayValue: metricIsWind ? convertWind(Number(row[metric.key] || 0)) : row[metric.key]}));
 
-    return <main className="content wind-point-detail"><div className="page-title"><p className="eyebrow">MEASURED WIND POINT · DETAILS</p><h1>{asset.name}</h1><p>{asset.region} · {asset.district} District</p></div><div className="district-context"><article><small>ZETDC region</small><strong>{asset.region}</strong><span>{asset.district} District</span></article><article><small>Latest measurement</small><strong>{asset.last_reading_at.slice(0, 10)}</strong><span>Current telemetry status</span></article></div><div className="stats dashboard-summary-cards"><article><span className="stat-icon s2"><Wind /></span><div><small>Measured average wind</small><strong>{avg.toFixed(2)} m/s</strong><em>weekly record-weighted mean</em></div></article><article><span className="stat-icon s1"><Wind /></span><div><small>Measured wind range</small><strong>{Number.isFinite(minimum) ? minimum.toFixed(2) : '0.00'}–{Number.isFinite(maximum) ? maximum.toFixed(2) : '0.00'} m/s</strong><em>source minimum to maximum</em></div></article><article><span className="stat-icon s0"><Settings /></span><div><small>Logger status</small><strong className={asset.status}>{asset.status}</strong><em>{asset.reading_count.toLocaleString()} measurements</em></div></article></div>
+    return <main className="content wind-point-detail"><div className="page-title"><p className="eyebrow">MEASURED WIND POINT · DETAILS</p><h1>{asset.name}</h1><p>{asset.region} · {asset.district} District</p></div><div className="district-context"><article><small>ZETDC region</small><strong>{asset.region}</strong><span>{asset.district} District</span></article><article><small>Latest measurement</small><strong>{asset.last_reading_at.slice(0, 10)}</strong><span>Current telemetry status</span></article></div><div className="stats dashboard-summary-cards"><article><span className="stat-icon s2"><Wind /></span><div><small>Measured average wind</small><strong>{formatWind(avg)}</strong><em>weekly record-weighted mean</em></div></article><article><span className="stat-icon s1"><Wind /></span><div><small>Measured wind range</small><strong>{formatWindRange(Number.isFinite(minimum) ? minimum : 0, Number.isFinite(maximum) ? maximum : 0)}</strong><em>source minimum to maximum</em></div></article><article><span className="stat-icon s0"><Settings /></span><div><small>Logger status</small><strong className={asset.status}>{asset.status}</strong><em>{asset.reading_count.toLocaleString()} measurements</em></div></article></div>
         <WindPointPhoto asset={asset}/>
-        <section className="chart-panel weekly-metrics-card"><div className="section-heading"><div><p className="eyebrow">WEEKLY MEASUREMENT HISTORY</p><h3>{metric.label} · daily result</h3></div><span>Latest seven source days</span></div><div className="weekly-metric-picker" role="group" aria-label="Choose weekly metric">{weeklyMetricOptions.map(option => <button type="button" key={option.key} className={option.key === metricKey ? 'active' : ''} onClick={() => setMetricKey(option.key)}><i style={{ background: option.color }}/>{option.label}</button>)}</div><ResponsiveContainer width="100%" height={270}><LineChart data={rows} margin={{ top: 12, right: 18, left: 4, bottom: 0 }}><CartesianGrid stroke="#c9e3f5" vertical={false}/><XAxis dataKey="date" tick={{ fontSize: 11 }} tickFormatter={value => String(value).slice(5)}/><YAxis tick={{ fontSize: 11 }} width={62} unit={` ${metric.unit}`}/><Tooltip formatter={(value: number) => [`${Number(value).toFixed(metric.decimals)} ${metric.unit}`, metric.label]} labelFormatter={value => `Date ${value}`}/><Line type="monotone" dataKey={metric.key} name={metric.label} stroke={metric.color} strokeWidth={3} dot={{ r: 3, fill: '#fff', strokeWidth: 2 }} activeDot={{ r: 6 }} connectNulls/></LineChart></ResponsiveContainer></section>
+        <section className="chart-panel weekly-metrics-card"><div className="section-heading"><div><p className="eyebrow">WEEKLY MEASUREMENT HISTORY</p><h3>{metric.label} · daily result</h3></div><span>Latest seven source days</span></div><div className="weekly-metric-picker" role="group" aria-label="Choose weekly metric">{weeklyMetricOptions.map(option => <button type="button" key={option.key} className={option.key === metricKey ? 'active' : ''} onClick={() => setMetricKey(option.key)}><i style={{ background: option.color }}/>{option.label}</button>)}</div><ResponsiveContainer width="100%" height={270}><LineChart data={chartRows} margin={{ top: 12, right: 18, left: 4, bottom: 0 }}><CartesianGrid stroke="#c9e3f5" vertical={false}/><XAxis dataKey="date" tick={{ fontSize: 11 }} tickFormatter={value => String(value).slice(5)}/><YAxis tick={{ fontSize: 11 }} width={62} unit={` ${metricUnit}`}/><Tooltip formatter={(value: number) => [`${Number(value).toFixed(metric.decimals)} ${metricUnit}`, metric.label]} labelFormatter={value => `Date ${value}`}/><Line type="monotone" dataKey="displayValue" name={metric.label} stroke={metric.color} strokeWidth={3} dot={{ r: 3, fill: '#fff', strokeWidth: 2 }} activeDot={{ r: 6 }} connectNulls/></LineChart></ResponsiveContainer></section>
     </main>;
 }
 const formatReportMonth = (month?: string) => {
@@ -699,10 +722,11 @@ const formatReportMonth = (month?: string) => {
     return new Intl.DateTimeFormat('en-ZW', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(Date.UTC(year, monthNumber - 1, 1)));
 };
 
-const formatSummaryWind = (value: any) => value == null ? '—' : `${Number(value).toFixed(2)} m/s`;
+const formatSummaryWind = (value: any) => value == null ? '—' : formatWind(Number(value));
 const formatSummaryDirection = (value: any) => value == null ? '—' : `${Number(value).toFixed(0)}°`;
 
 function SummaryDetail({ token, liveRevision }: { token: string; liveRevision: number }) {
+    const dayPeriod = useDayPeriod();
     const { focus = 'fleet' } = useParams();
     const [assets, setAssets] = useState<any[]>([]);
     const [metrics, setMetrics] = useState<any>();
@@ -720,7 +744,7 @@ function SummaryDetail({ token, liveRevision }: { token: string; liveRevision: n
                 .catch(() => undefined);
         }, 60 * 60 * 1000);
         return () => { active = false; window.clearInterval(refresh); };
-    }, [token, liveRevision]);
+    }, [token, liveRevision, dayPeriod]);
 
     if (!metrics || !overview) return <Loading />;
 
@@ -738,7 +762,7 @@ function SummaryDetail({ token, liveRevision }: { token: string; liveRevision: n
     };
     const [title, note] = labels[focus] || labels.fleet;
     const value = focus === 'range'
-        ? `${Number(metrics.fleet.min_wind_speed).toFixed(2)}–${Number(metrics.fleet.max_wind_speed).toFixed(2)} m/s`
+        ? formatWindRange(metrics.fleet.min_wind_speed, metrics.fleet.max_wind_speed)
         : isMastMonth || isLive
             ? formatSummaryWind(monthly?.average_wind_speed)
             : focus === 'availability' ? `${metrics.fleet.uptime}%` : String(assets.length);
@@ -767,9 +791,9 @@ function SummaryDetail({ token, liveRevision }: { token: string; liveRevision: n
         <div className="stats"><article><span className="stat-icon s2">{isLive || isMastMonth || focus === 'range' ? <Wind /> : <Activity />}</span><div><small>{summaryLabel}</small><strong>{value}</strong><em>{summaryNote}</em></div></article></div>
         <div className="table-panel">
             <div className="section-heading"><div><p className="eyebrow">{isLive ? 'PROVINCE BREAKDOWN' : 'POINT BREAKDOWN'}</p><h3>{isLive ? `${liveMonthLabel} live wind across Zimbabwe’s 10 provinces` : isMastMonth ? `${mastMonthLabel} mast wind details` : focus === 'fleet' ? 'Wind point register' : 'Measured wind details'}</h3></div><button className="compact" onClick={() => navigateApp('/')}>Back to fleet map</button></div>
-            {isLive ? <table><thead><tr><th>Province</th><th>Reference location</th><th>Status</th><th>Average wind</th><th>Wind range</th><th>Direction</th></tr></thead><tbody>{liveRows.map((province: any) => <tr key={province.province}><td><strong>{province.province}</strong></td><td>{province.location}</td><td><b className={`summary-status ${province.status}`}>{province.status}</b></td><td>{formatSummaryWind(province.average_wind_speed)}</td><td>{province.minimum_wind_speed == null ? '—' : `${Number(province.minimum_wind_speed).toFixed(2)}–${Number(province.maximum_wind_speed).toFixed(2)} m/s`}</td><td>{formatSummaryDirection(province.average_wind_direction)}</td></tr>)}</tbody></table>
-                : isMastMonth ? <table><thead><tr><th>Wind point</th><th>Location</th><th>Status</th><th>Average wind</th><th>Wind range</th><th>Direction</th></tr></thead><tbody>{mastRows.map((point: any) => <tr className="summary-row" key={point.turbine_id} onClick={() => navigateApp('/turbines/' + point.turbine_id)}><td>{point.name}</td><td>{point.province}</td><td><b className={point.status}>{point.status}</b></td><td>{formatSummaryWind(point.metrics.wind_speed)}</td><td>{Number(point.metrics.wind_speed_min).toFixed(2)}–{Number(point.metrics.wind_speed_max).toFixed(2)} m/s</td><td>{formatSummaryDirection(point.metrics.wind_direction)}</td></tr>)}</tbody></table>
-                    : <table><thead><tr><th>Wind point</th><th>Location</th><th>Status</th><th>Average wind</th><th>Wind range</th><th>Direction</th></tr></thead><tbody>{assets.map(t => { const wind = Number(t.average_wind_speed || 0).toFixed(2), minimum = Number(t.minimum_wind_speed || 0).toFixed(2), maximum = Number(t.maximum_wind_speed || 0).toFixed(2), direction = Number(t.latest_wind_direction || 0).toFixed(0); return <tr className="summary-row" key={t.id} onClick={() => navigateApp('/turbines/' + t.id)}><td>{t.name}</td><td>{t.province}</td><td><b className={t.status}>{t.status}</b></td><td>{wind} m/s</td><td>{minimum}–{maximum} m/s</td><td>{direction}°</td></tr>; })}</tbody></table>}
+            {isLive ? <table><thead><tr><th>Province</th><th>Reference location</th><th>Status</th><th>Average wind</th><th>Wind range</th><th>Direction</th></tr></thead><tbody>{liveRows.map((province: any) => <tr key={province.province}><td><strong>{province.province}</strong></td><td>{province.location}</td><td><b className={`summary-status ${province.status}`}>{province.status}</b></td><td>{formatSummaryWind(province.average_wind_speed)}</td><td>{province.minimum_wind_speed == null ? '—' : formatWindRange(province.minimum_wind_speed, province.maximum_wind_speed)}</td><td>{formatSummaryDirection(province.average_wind_direction)}</td></tr>)}</tbody></table>
+                : isMastMonth ? <table><thead><tr><th>Wind point</th><th>Location</th><th>Status</th><th>Average wind</th><th>Wind range</th><th>Direction</th></tr></thead><tbody>{mastRows.map((point: any) => <tr className="summary-row" key={point.turbine_id} onClick={() => navigateApp('/turbines/' + point.turbine_id)}><td>{point.name}</td><td>{point.province}</td><td><b className={point.status}>{point.status}</b></td><td>{formatSummaryWind(point.metrics.wind_speed)}</td><td>{formatWindRange(point.metrics.wind_speed_min, point.metrics.wind_speed_max)}</td><td>{formatSummaryDirection(point.metrics.wind_direction)}</td></tr>)}</tbody></table>
+                    : <table><thead><tr><th>Wind point</th><th>Location</th><th>Status</th><th>Average wind</th><th>Wind range</th><th>Direction</th></tr></thead><tbody>{assets.map(t => { const direction = Number(t.latest_wind_direction || 0).toFixed(0); return <tr className="summary-row" key={t.id} onClick={() => navigateApp('/turbines/' + t.id)}><td>{t.name}</td><td>{t.province}</td><td><b className={t.status}>{t.status}</b></td><td>{formatWind(t.average_wind_speed || 0)}</td><td>{formatWindRange(t.minimum_wind_speed || 0, t.maximum_wind_speed || 0)}</td><td>{direction}°</td></tr>; })}</tbody></table>}
             {isLive && <p className="summary-source-note">Each province uses its capital as a consistent Open-Meteo 10 m wind reference location. Figures run from the first day of the current month through the latest daily online refresh.</p>}
         </div>
     </main>;
@@ -780,11 +804,11 @@ const historyMetricColors: Record<string, string> = {
     air_pressure: '#2a9b70', air_density: '#4d9dca', availability_pct: '#d49e16', data_quality_pct: '#d85e76',
 };
 
-const historyExportColumns = [
+const historyExportColumns = () => [
     ['Date', (day: any) => day.date],
-    ['Average wind speed (m/s)', (day: any) => day.metrics.wind_speed],
-    ['Minimum wind speed (m/s)', (day: any) => day.metrics.wind_speed_min],
-    ['Maximum wind speed (m/s)', (day: any) => day.metrics.wind_speed_max],
+    [`Average wind speed (${getWindUnit()})`, (day: any) => convertWind(day.metrics.wind_speed)],
+    [`Minimum wind speed (${getWindUnit()})`, (day: any) => convertWind(day.metrics.wind_speed_min)],
+    [`Maximum wind speed (${getWindUnit()})`, (day: any) => convertWind(day.metrics.wind_speed_max)],
     ['Wind direction (degrees)', (day: any) => day.metrics.wind_direction],
     ['Temperature (°C)', (day: any) => day.metrics.temperature],
     ['Humidity (%)', (day: any) => day.metrics.humidity],
@@ -803,8 +827,8 @@ const historyDelimitedData = (days: any[], separator: string, sourceLabel: strin
     return [
         ['Data source', sourceLabel].map(escapeValue).join(separator),
         '',
-        historyExportColumns.map(([label]) => escapeValue(label)).join(separator),
-        ...days.map(day => historyExportColumns.map(([, value]) => escapeValue(value(day))).join(separator)),
+        historyExportColumns().map(([label]) => escapeValue(label)).join(separator),
+        ...days.map(day => historyExportColumns().map(([, value]) => escapeValue(value(day))).join(separator)),
     ].join('\r\n');
 };
 
@@ -826,14 +850,15 @@ const historyExcelWorkbook = (worksheets: { name: string; rows: any[] }[], sourc
     const worksheetXml = worksheets.map(sheet => {
         const name = sheet.name.replace(/[\\/:?*\[\]]/g, ' ').slice(0, 31) || 'Wind point';
         const source = `<Row><Cell ss:StyleID="Header"><Data ss:Type="String">Data source</Data></Cell><Cell><Data ss:Type="String">${escapeHistoryXml(sourceLabel)}</Data></Cell></Row><Row/>`;
-        const header = `<Row>${historyExportColumns.map(([label]) => `<Cell ss:StyleID="Header"><Data ss:Type="String">${escapeHistoryXml(label)}</Data></Cell>`).join('')}</Row>`;
-        const rows = sheet.rows.map(row => `<Row>${historyExportColumns.map(([, value]) => { const cell = value(row); const type = typeof cell === 'number' ? 'Number' : 'String'; return `<Cell><Data ss:Type="${type}">${escapeHistoryXml(cell)}</Data></Cell>`; }).join('')}</Row>`).join('');
+        const header = `<Row>${historyExportColumns().map(([label]) => `<Cell ss:StyleID="Header"><Data ss:Type="String">${escapeHistoryXml(label)}</Data></Cell>`).join('')}</Row>`;
+        const rows = sheet.rows.map(row => `<Row>${historyExportColumns().map(([, value]) => { const cell = value(row); const type = typeof cell === 'number' ? 'Number' : 'String'; return `<Cell><Data ss:Type="${type}">${escapeHistoryXml(cell)}</Data></Cell>`; }).join('')}</Row>`).join('');
         return `<Worksheet ss:Name="${escapeHistoryXml(name)}"><Table>${source}${header}${rows}</Table><WorksheetOptions xmlns="urn:schemas-microsoft-com:office:excel"><FreezePanes/><FrozenNoSplit/><SplitHorizontal>3</SplitHorizontal><TopRowBottomPane>3</TopRowBottomPane></WorksheetOptions></Worksheet>`;
     }).join('');
     return `<?xml version="1.0" encoding="UTF-8"?><?mso-application progid="Excel.Sheet"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet" xmlns:x="urn:schemas-microsoft-com:office:excel"><Styles><Style ss:ID="Header"><Font ss:Bold="1"/><Interior ss:Color="#DFF2FF" ss:Pattern="Solid"/></Style></Styles>${worksheetXml}</Workbook>`;
 };
 
-function HistoryWorkspace({ token, liveRevision }: { token: string; liveRevision: number }) {
+function HistoryWorkspace({ token, liveRevision, active }: { token: string; liveRevision: number; active: boolean }) {
+    const dayPeriod = useDayPeriod();
     const [histories, setHistories] = useState<any>();
     const [sourceMode, setSourceMode] = useState<'zetdc' | 'live' | 'difference'>('zetdc');
     const [metricKey, setMetricKey] = useState('wind_speed');
@@ -844,21 +869,22 @@ function HistoryWorkspace({ token, liveRevision }: { token: string; liveRevision
     const [exportStatus, setExportStatus] = useState('');
 
     useEffect(() => {
-        let active = true;
+        if (!active) return;
+        let alive = true;
         const mastHistory = fetchApi('/history', token);
         const liveHistory = fetchApi('/history?source=live', token).catch(() => null);
         mastHistory.then(data => {
-            if (!active) return;
+            if (!alive) return;
             setHistories({ zetdc: data, live: null });
             const initialYear = data.years.includes(2026) ? 2026 : data.years[data.years.length - 1];
             setYear(initialYear);
             setMonth(null);
         });
         liveHistory.then(live => {
-            if (active) setHistories((current: any) => current ? { ...current, live } : current);
+            if (alive) setHistories((current: any) => current ? { ...current, live } : current);
         });
-        return () => { active = false; };
-    }, [token, liveRevision]);
+        return () => { alive = false; };
+    }, [token, liveRevision, dayPeriod, active]);
 
     useEffect(() => {
         if (month == null) return;
@@ -911,7 +937,7 @@ function HistoryWorkspace({ token, liveRevision }: { token: string; liveRevision
     const sortedYears = (months: any[]) => [...new Set(months.map((item: any) => item.year))].sort();
     const history = sourceMode === 'live' && histories.live ? histories.live : sourceMode === 'difference' && histories.live ? differenceHistory(histories.live, histories.zetdc) : histories.zetdc;
     const sourceLabel = sourceMode === 'live' ? 'Live Wind Maps Data' : sourceMode === 'difference' ? 'Live minus Wind Masts' : 'Wind Masts';
-    const metrics = history.metrics.map((item: any) => ({ ...item, color: historyMetricColors[item.key] || '#087fc3' }));
+    const metrics = history.metrics.map((item: any) => ({ ...item, unit: item.key.startsWith('wind_speed') ? getWindUnit() : item.unit, color: historyMetricColors[item.key] || '#087fc3' }));
     const metric = metrics.find((item: any) => item.key === metricKey) || metrics[0];
     const windPoints = history.wind_points || [];
     const selectedPoint = windPoints.find((item: any) => String(item.turbine_id) === pointId);
@@ -925,9 +951,14 @@ function HistoryWorkspace({ token, liveRevision }: { token: string; liveRevision
     const formatMetricValue = (key: string, value: any) => {
         const definition = metrics.find((item: any) => item.key === key);
         const digits = key === 'air_density' ? 4 : key.startsWith('wind_speed') ? 2 : 1;
-        return value == null ? '—' : `${Number(value).toLocaleString('en-US', { maximumFractionDigits: digits })} ${definition?.unit || ''}`;
+        if (value == null) return '—';
+        if (key.startsWith('wind_speed')) return formatWind(Number(value), digits);
+        return `${Number(value).toLocaleString('en-US', { maximumFractionDigits: digits })} ${definition?.unit || ''}`;
     };
     const formatValue = (value: any) => formatMetricValue(metricKey, value);
+    const formatChartValue = (value: any) => metricKey.startsWith('wind_speed')
+        ? `${Number(value).toLocaleString('en-US', {maximumFractionDigits: 2})} ${getWindUnit()}`
+        : formatValue(value);
     const chooseYear = (targetYear: number) => {
         setYear(targetYear);
         setMonth(null);
@@ -959,7 +990,7 @@ function HistoryWorkspace({ token, liveRevision }: { token: string; liveRevision
     }).filter(Boolean) || [];
     const registerDays = activeRegisterPoint ? pointDailyRows(String(activeRegisterPoint.turbine_id)) : [];
     const registerScopeName = activeRegisterPoint?.name || scopeName;
-    const dailyChart = selectedDays.map((day: any) => ({ date: day.date, day: String(day.day).padStart(2, '0'), value: day.metrics[metricKey] })).filter((day: any) => day.value != null);
+    const dailyChart = selectedDays.map((day: any) => ({ date: day.date, day: String(day.day).padStart(2, '0'), value: metricKey.startsWith('wind_speed') ? convertWind(day.metrics[metricKey]) : day.metrics[metricKey] })).filter((day: any) => day.value != null);
     const exportScope = registerScopeName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '');
     const exportFilename = selected ? `daily-measurement-register-${exportScope}-${selected.year}-${String(selected.month).padStart(2, '0')}.csv` : '';
     const csvData = selected ? historyDelimitedData(registerDays, ',', sourceLabel) : '';
@@ -1050,7 +1081,7 @@ function HistoryWorkspace({ token, liveRevision }: { token: string; liveRevision
 
         <section className="history-step history-month-step"><header><b>04</b><div><p className="eyebrow">MONTH</p><h2>{metric.label} · {year}</h2></div><span>{scopeName} · {sourceLabel}</span></header><div className="history-month-grid">{historyMonthNames.map((name, index) => { const item = yearRows.find((row: any) => row.month === index + 1); const scoped = monthScope(item); const hasData = scoped?.metrics?.[metricKey] != null; return <button type="button" key={name} disabled={!hasData} className={`${hasData ? 'has-data' : 'no-data'} ${month === index + 1 && hasData ? 'active' : ''}`} onClick={() => openMonth(index + 1)}><small>{String(index + 1).padStart(2, '0')}</small><strong>{name}</strong><span>{hasData ? formatValue(scoped.metrics[metricKey]) : 'No data'}</span>{hasData && <em><i/> Monthly result · {pointId === 'all' ? `${item.wind_points} points` : scopeName}</em>}</button>; })}</div></section>
 
-        {selected ? <div className="history-modal" role="dialog" aria-modal="true" aria-labelledby="history-dialog-title"><section className="history-detail"><header><div><p className="eyebrow">DAILY HISTORY DRILL-DOWN</p><h2 id="history-dialog-title">{historyMonthNames[selected.month - 1]} {selected.year}</h2><span>{metric.label} day by day · {scopeName}</span></div><div className="history-detail-heading-actions"><strong style={{ color: metric.color }}>{formatValue(selectedScope.metrics[metricKey])}</strong><button type="button" className="history-close" onClick={() => setMonth(null)} aria-label="Close daily history drill-down"><X/></button></div></header><div className="history-export-bar"><div className="history-export-intro"><b>Daily measurement register</b><span>Excel creates {registerPoints.length} wind-point worksheet tabs. Copy, email, and share use the active register tab.</span></div><label className="history-popup-scope"><span>Graph scope</span><select value={pointId} onChange={event => { const value = event.target.value; setPointId(value); if (value !== 'all') setRegisterPointId(value); setExportStatus(''); }}><option value="all">All wind points</option>{selected.points.map((point: any) => <option key={point.turbine_id} value={String(point.turbine_id)}>{point.name}</option>)}</select></label><div className="history-export-actions"><button type="button" onClick={copyData}><Copy/>Copy active tab</button><button type="button" onClick={downloadExcel}><Download/>Export Excel</button><button type="button" onClick={emailData}><Mail/>Email active tab</button><button type="button" className="primary" onClick={shareData}><Share2/>Share / save</button></div>{exportStatus && <p className="history-export-status" role="status" aria-live="polite">{exportStatus}</p>}</div><div className="history-average-note"><b>{scopeName}</b><span>Metric figures in the summary cards reflect the selected month and wind-point scope. Measurement counts are monthly totals.</span></div><div className="history-detail-kpis"><article><small>Monthly result</small><strong>{formatValue(selectedScope.metrics[metricKey])}</strong><span>{metric.label} · {scopeName}</span></article><article><small>Measurements</small><strong>{selectedScope.records.toLocaleString()}</strong><span>{scopeName} monthly total</span></article><article><small>Reporting wind points</small><strong>{pointId === 'all' ? selected.wind_points : 1}</strong><span>{scopeName}</span></article></div><div className="history-chart"><div className="history-chart-heading"><div><p className="eyebrow">DAILY TREND</p><h3>{metric.label} by day · {scopeName}</h3></div><span>{dailyChart.length} recorded day{dailyChart.length === 1 ? '' : 's'}</span></div><ResponsiveContainer width="100%" height={270}><LineChart data={dailyChart} margin={{ top: 12, right: 18, left: 5, bottom: 5 }}><CartesianGrid stroke="#dceaf3" vertical={false}/><XAxis dataKey="day" tick={{ fontSize: 10 }}/><YAxis tick={{ fontSize: 10 }} unit={` ${metric.unit}`}/><Tooltip labelFormatter={(_, payload) => `${payload?.[0]?.payload?.date || ''} · ${scopeName}`} formatter={(value: number) => [formatValue(value), metric.label]}/><Line type="monotone" dataKey="value" name={`${metric.label} · ${scopeName}`} stroke={metric.color} strokeWidth={3} dot={{ r: 3, fill: '#fff', strokeWidth: 2 }} activeDot={{ r: 6 }}/></LineChart></ResponsiveContainer></div><div className="history-daily-table"><header><div><p className="eyebrow">DAY-BY-DAY RECORDING</p><h3>Daily measurement register</h3></div><span>{registerScopeName} · {registerDays.length} recorded days</span></header><div className="history-register-tabs" role="tablist" aria-label="Available wind points for the selected month and metric">{registerPoints.map((point: any) => { const tabId = String(point.turbine_id); const active = String(activeRegisterPoint?.turbine_id) === tabId; return <button type="button" role="tab" id={`history-register-tab-${tabId}`} aria-selected={active} key={tabId} className={active ? 'active' : ''} onClick={() => { setRegisterPointId(tabId); setExportStatus(''); }}><span>{point.name.replace(/ Wind Point$/i, '')}</span><small>{point.records.toLocaleString()} records</small></button>; })}</div><div role="tabpanel" aria-labelledby={`history-register-tab-${activeRegisterPoint?.turbine_id || ''}`}><table><thead><tr><th>Date</th><th>Average wind</th><th>Minimum wind</th><th>Maximum wind</th><th>Direction</th><th>Temperature</th><th>Humidity</th><th>Air pressure</th><th>Air density</th><th>Availability</th><th>Data quality</th><th>Measurements</th></tr></thead><tbody>{registerDays.map((day: any) => <tr key={day.date}><td><strong>{day.date}</strong></td><td>{formatMetricValue('wind_speed', day.metrics.wind_speed)}</td><td>{formatMetricValue('wind_speed_min', day.metrics.wind_speed_min)}</td><td>{formatMetricValue('wind_speed_max', day.metrics.wind_speed_max)}</td><td>{formatMetricValue('wind_direction', day.metrics.wind_direction)}</td><td>{formatMetricValue('temperature', day.metrics.temperature)}</td><td>{formatMetricValue('humidity', day.metrics.humidity)}</td><td>{formatMetricValue('air_pressure', day.metrics.air_pressure)}</td><td>{formatMetricValue('air_density', day.metrics.air_density)}</td><td>{formatMetricValue('availability_pct', day.metrics.availability_pct)}</td><td>{formatMetricValue('data_quality_pct', day.metrics.data_quality_pct)}</td><td>{day.records.toLocaleString()}</td></tr>)}</tbody></table></div></div></section></div> : <section className="history-empty"><HistoryIcon/><h2>Select a month to view its daily history</h2><p>Choose a green month to open the {scopeName} full-page measurement register.</p></section>}
+        {selected ? <div className="history-modal" role="dialog" aria-modal="true" aria-labelledby="history-dialog-title"><section className="history-detail"><header><div><p className="eyebrow">DAILY HISTORY DRILL-DOWN</p><h2 id="history-dialog-title">{historyMonthNames[selected.month - 1]} {selected.year}</h2><span>{metric.label} day by day · {scopeName}</span></div><div className="history-detail-heading-actions"><strong style={{ color: metric.color }}>{formatValue(selectedScope.metrics[metricKey])}</strong><button type="button" className="history-close" onClick={() => setMonth(null)} aria-label="Close daily history drill-down"><X/></button></div></header><div className="history-export-bar"><div className="history-export-intro"><b>Daily measurement register</b><span>Excel creates {registerPoints.length} wind-point worksheet tabs. Copy, email, and share use the active register tab.</span></div><label className="history-popup-scope"><span>Graph scope</span><select value={pointId} onChange={event => { const value = event.target.value; setPointId(value); if (value !== 'all') setRegisterPointId(value); setExportStatus(''); }}><option value="all">All wind points</option>{selected.points.map((point: any) => <option key={point.turbine_id} value={String(point.turbine_id)}>{point.name}</option>)}</select></label><div className="history-export-actions"><button type="button" onClick={copyData}><Copy/>Copy active tab</button><button type="button" onClick={downloadExcel}><Download/>Export Excel</button><button type="button" onClick={emailData}><Mail/>Email active tab</button><button type="button" className="primary" onClick={shareData}><Share2/>Share / save</button></div>{exportStatus && <p className="history-export-status" role="status" aria-live="polite">{exportStatus}</p>}</div><div className="history-average-note"><b>{scopeName}</b><span>Metric figures in the summary cards reflect the selected month and wind-point scope. Measurement counts are monthly totals.</span></div><div className="history-detail-kpis"><article><small>Monthly result</small><strong>{formatValue(selectedScope.metrics[metricKey])}</strong><span>{metric.label} · {scopeName}</span></article><article><small>Measurements</small><strong>{selectedScope.records.toLocaleString()}</strong><span>{scopeName} monthly total</span></article><article><small>Reporting wind points</small><strong>{pointId === 'all' ? selected.wind_points : 1}</strong><span>{scopeName}</span></article></div><div className="history-chart"><div className="history-chart-heading"><div><p className="eyebrow">DAILY TREND</p><h3>{metric.label} by day · {scopeName}</h3></div><span>{dailyChart.length} recorded day{dailyChart.length === 1 ? '' : 's'}</span></div><ResponsiveContainer width="100%" height={270}><LineChart data={dailyChart} margin={{ top: 12, right: 18, left: 5, bottom: 5 }}><CartesianGrid stroke="#dceaf3" vertical={false}/><XAxis dataKey="day" tick={{ fontSize: 10 }}/><YAxis tick={{ fontSize: 10 }} unit={` ${metric.unit}`}/><Tooltip labelFormatter={(_, payload) => `${payload?.[0]?.payload?.date || ''} · ${scopeName}`} formatter={(value: number) => [formatChartValue(value), metric.label]}/><Line type="monotone" dataKey="value" name={`${metric.label} · ${scopeName}`} stroke={metric.color} strokeWidth={3} dot={{ r: 3, fill: '#fff', strokeWidth: 2 }} activeDot={{ r: 6 }}/></LineChart></ResponsiveContainer></div><div className="history-daily-table"><header><div><p className="eyebrow">DAY-BY-DAY RECORDING</p><h3>Daily measurement register</h3></div><span>{registerScopeName} · {registerDays.length} recorded days</span></header><div className="history-register-tabs" role="tablist" aria-label="Available wind points for the selected month and metric">{registerPoints.map((point: any) => { const tabId = String(point.turbine_id); const active = String(activeRegisterPoint?.turbine_id) === tabId; return <button type="button" role="tab" id={`history-register-tab-${tabId}`} aria-selected={active} key={tabId} className={active ? 'active' : ''} onClick={() => { setRegisterPointId(tabId); setExportStatus(''); }}><span>{point.name.replace(/ Wind Point$/i, '')}</span><small>{point.records.toLocaleString()} records</small></button>; })}</div><div role="tabpanel" aria-labelledby={`history-register-tab-${activeRegisterPoint?.turbine_id || ''}`}><table><thead><tr><th>Date</th><th>Average wind</th><th>Minimum wind</th><th>Maximum wind</th><th>Direction</th><th>Temperature</th><th>Humidity</th><th>Air pressure</th><th>Air density</th><th>Availability</th><th>Data quality</th><th>Measurements</th></tr></thead><tbody>{registerDays.map((day: any) => <tr key={day.date}><td><strong>{day.date}</strong></td><td>{formatMetricValue('wind_speed', day.metrics.wind_speed)}</td><td>{formatMetricValue('wind_speed_min', day.metrics.wind_speed_min)}</td><td>{formatMetricValue('wind_speed_max', day.metrics.wind_speed_max)}</td><td>{formatMetricValue('wind_direction', day.metrics.wind_direction)}</td><td>{formatMetricValue('temperature', day.metrics.temperature)}</td><td>{formatMetricValue('humidity', day.metrics.humidity)}</td><td>{formatMetricValue('air_pressure', day.metrics.air_pressure)}</td><td>{formatMetricValue('air_density', day.metrics.air_density)}</td><td>{formatMetricValue('availability_pct', day.metrics.availability_pct)}</td><td>{formatMetricValue('data_quality_pct', day.metrics.data_quality_pct)}</td><td>{day.records.toLocaleString()}</td></tr>)}</tbody></table></div></div></section></div> : <section className="history-empty"><HistoryIcon/><h2>Select a month to view its daily history</h2><p>Choose a green month to open the {scopeName} full-page measurement register.</p></section>}
     </main>;
 }
 

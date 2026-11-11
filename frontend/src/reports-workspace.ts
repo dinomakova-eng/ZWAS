@@ -1,6 +1,7 @@
 import './reports-workspace.css';
 import {getApiData, prefetchAnalytics} from './data-client';
 import {navigateApp} from './navigation';
+import {convertWind, getWindUnit, subscribeWindMeasure} from './wind-measure';
 
 type Asset = {id: number; name: string; region: string; district: string; source_folder: string; source_id: string};
 type DailyReading = {turbine_id: number; date: string; records: number; wind_speed?: number; wind_speed_min?: number; wind_speed_max?: number; wind_direction?: number; temperature?: number; humidity?: number; air_pressure?: number; air_density?: number; availability_pct?: number; data_quality_pct?: number};
@@ -48,12 +49,15 @@ const circularAverage = (rows: DailyReading[]) => {
 };
 const directionDifference = (left: number, right: number) => ((left - right + 540) % 360) - 180;
 const number = (value: number, digits = 2) => new Intl.NumberFormat('en-US', {maximumFractionDigits: digits}).format(value);
-const metricUnit = (metric: MetricKey) => ({wind: 'm/s', minWind: 'm/s', maxWind: 'm/s', direction: '°', availability: '%', quality: '%', temperature: '°C', humidity: '%', pressure: 'hPa', density: 'kg/m3', records: 'records', reporting: 'points', latest: ''}[metric]);
+const windMetrics = new Set<MetricKey>(['wind', 'minWind', 'maxWind']);
+const metricUnits: Record<MetricKey, string> = {wind: '', minWind: '', maxWind: '', direction: '°', availability: '%', quality: '%', temperature: '°C', humidity: '%', pressure: 'hPa', density: 'kg/m3', records: 'records', reporting: 'points', latest: ''};
+const metricUnit = (metric: MetricKey) => windMetrics.has(metric) ? getWindUnit() : metricUnits[metric];
 const formatMetric = (metric: MetricKey, value: number | string) => {
   if (metric === 'latest') return String(value || '—');
   if (metric === 'records') return Number(value).toLocaleString();
   if (metric === 'reporting') return `${number(Number(value), 0)} point${Number(value) === 1 ? '' : 's'}`;
-  return `${number(Number(value), metric === 'density' ? 4 : metric === 'direction' ? 1 : 2)} ${metricUnit(metric)}`.trim();
+  const displayValue = windMetrics.has(metric) ? convertWind(Number(value)) : Number(value);
+  return `${number(displayValue, metric === 'density' ? 4 : metric === 'direction' ? 1 : 2)} ${metricUnit(metric)}`.trim();
 };
 
 const dispose = () => {
@@ -77,6 +81,10 @@ const enhance = async () => {
     host = document.createElement('main');
     host.className = 'content reports-host';
     workspace.append(host);
+  }
+  if (host.dataset.scopeStale === 'true') {
+    delete host.dataset.enhanced;
+    delete host.dataset.scopeStale;
   }
   if (host.dataset.loading || host.dataset.enhanced) return;
   host.dataset.loading = 'true';
@@ -185,6 +193,7 @@ const enhance = async () => {
       });
     };
     draw();
+    subscribeWindMeasure(draw);
   } finally {
     delete host.dataset.loading;
   }

@@ -4,6 +4,7 @@ import './analysis-hub-sizing.css';
 import './bi-report-export.css';
 import {getApiData, getJsonResource} from './data-client';
 import {navigateApp} from './navigation';
+import {convertWind, formatWind, formatWindRange, getWindUnit, subscribeWindMeasure} from './wind-measure';
 
 const API = '/api';
 const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
@@ -111,6 +112,10 @@ const enhance = async () => {
   if (window.location.pathname !== '/reports/analytics') return;
   const host = document.querySelector<HTMLElement>('.workspace .content.analytics-host');
   const auth = JSON.parse(localStorage.getItem('zetdc-auth') || '{}');
+  if (host?.dataset.scopeStale === 'true') {
+    delete host.dataset.enhanced;
+    delete host.dataset.scopeStale;
+  }
   if (!host || !auth.t || host.dataset.loading || host.dataset.enhanced) return;
   host.dataset.loading = 'true';
 
@@ -154,8 +159,12 @@ const enhance = async () => {
         availability: weightedAverage(rows, 'availability_pct'), records: sum(rows.map(row => row.records)),
       };
     });
-    const metricValue = (row: PointMetric) => safe(row[state.metric as keyof PointMetric]);
-    const unit = () => labels[state.metric]?.[1] || '';
+    const isWindMetric = () => ['wind', 'minWind', 'maxWind'].includes(state.metric);
+    const metricValue = (row: PointMetric) => {
+      const value = safe(row[state.metric as keyof PointMetric]);
+      return isWindMetric() ? convertWind(value) : value;
+    };
+    const unit = () => isWindMetric() ? getWindUnit() : labels[state.metric]?.[1] || '';
     const formatted = (value: number) => `${fmt(value, metricDigits(state.metric))} ${unit()}`.trim();
     const scopeLabel = () => state.point === 'All wind points'
       ? `${state.province} · ${selectedPoints().length} wind point${selectedPoints().length === 1 ? '' : 's'}`
@@ -232,8 +241,8 @@ const enhance = async () => {
         ['Scope', scopeLabel()], ['Window', `Latest ${state.days} source day${state.days === 1 ? '' : 's'} per point`],
         ['Selected metric', `${labels[state.metric]?.[0]} (${unit()})`],
       ];
-      const columns = ['Wind point', 'Province', 'ZETDC region', 'District', 'Latitude', 'Longitude', 'Folder', 'Logger', labels[state.metric]?.[0], 'Unit', 'Average wind speed (m/s)', 'Minimum wind speed (m/s)', 'Maximum wind speed (m/s)', 'Wind direction (degrees)', 'Temperature (°C)', 'Humidity (%)', 'Air pressure (hPa)', 'Air density (kg/m3)', 'Availability (%)', 'Data quality (%)', 'Records'];
-      const data = rows.map(row => [row.name, row.province, row.region, row.district, row.lat, row.lon, row.source_folder, row.source_id, metricValue(row), unit(), row.wind, row.minWind, row.maxWind, row.direction, row.temperature, row.humidity, row.pressure, row.density, row.availability, row.quality, row.records]);
+      const columns = ['Wind point', 'Province', 'ZETDC region', 'District', 'Latitude', 'Longitude', 'Folder', 'Logger', labels[state.metric]?.[0], 'Unit', `Average wind speed (${getWindUnit()})`, `Minimum wind speed (${getWindUnit()})`, `Maximum wind speed (${getWindUnit()})`, 'Wind direction (degrees)', 'Temperature (°C)', 'Humidity (%)', 'Air pressure (hPa)', 'Air density (kg/m3)', 'Availability (%)', 'Data quality (%)', 'Records'];
+      const data = rows.map(row => [row.name, row.province, row.region, row.district, row.lat, row.lon, row.source_folder, row.source_id, metricValue(row), unit(), convertWind(row.wind), convertWind(row.minWind), convertWind(row.maxWind), row.direction, row.temperature, row.humidity, row.pressure, row.density, row.availability, row.quality, row.records]);
       const csv = '\ufeff' + [...metadata.map(row => row.map(csvCell).join(',')), '', columns.map(csvCell).join(','), ...data.map(row => row.map(csvCell).join(','))].join('\r\n');
       download(csv, 'text/csv;charset=utf-8', `${fileSlug(state.template)}-${new Date().toISOString().slice(0, 10)}.csv`);
     };
@@ -330,7 +339,7 @@ const enhance = async () => {
         <div class="bi-filter-context"><span>Active context:</span><b>${html(sourceLabel())} · ${html(scopeLabel())} · latest ${state.days} days per point</b><i>${sourceRecordCount.toLocaleString()} records</i></div>
         <div class="bi-report-content"><section class="bi-pdf-page bi-pdf-page-one"><header class="bi-export-header"><div><div><p>WIND MASTS</p><h1>${html(state.template)}</h1><span>Wind Resource Assessment System · Advanced Analytics Report</span></div></div><dl><div><dt>Generated</dt><dd>${html(generatedAt)}</dd></div><div><dt>Source</dt><dd>${html(sourceLabel())}</dd></div><div><dt>Scope</dt><dd>${html(scopeLabel())}</dd></div><div><dt>Window</dt><dd>Latest ${state.days} source days per point</dd></div></dl></header>
           <section class="bi-powerbi-grid"><section class="bi-canvas" data-visualization="${state.visualization}"><header><div><p class="eyebrow">${state.visualization.toUpperCase()}</p><h2>${html(labels[state.metric]?.[0])} by wind point</h2><span>Latest ${state.days} source days per point · ${fmt(quality)}% average quality</span></div></header><div class="bi-chart">${visualizationMarkup}</div><footer><span>Dimension: wind point</span><span>Measure: ${html(labels[state.metric]?.[0])} (${html(unit())})</span><span>${html(sourceLabel())}</span></footer></section>${mapMarkup(rows)}</section></section>
-          <section class="bi-pdf-page bi-pdf-page-two"><section class="bi-bottom-grid"><section class="bi-table-panel"><header><div><p class="eyebrow">FILTERED SITE DETAIL</p><h2>Wind-point results and source coverage</h2></div><span>${rows.length} selected point${rows.length === 1 ? '' : 's'}</span></header><div class="bi-table-wrap"><table><thead><tr><th>Wind point</th><th>Province / region</th><th>${html(labels[state.metric]?.[0])}</th><th>Average wind</th><th>Wind range</th><th>Direction</th><th>Quality</th><th>Records</th></tr></thead><tbody>${ranked.map(row => `<tr data-point="${row.id}"><td><b>${html(row.name)}</b><small>${html(row.source_folder)} · ${html(row.source_id)}</small></td><td>${html(row.province)}<small>${html(row.region)} · ${html(row.district)}</small></td><td><b>${html(formatted(metricValue(row)))}</b></td><td>${fmt(row.wind)} m/s</td><td>${fmt(row.minWind)}–${fmt(row.maxWind)} m/s</td><td>${fmt(row.direction, 1)}°</td><td>${fmt(row.quality)}%</td><td>${row.records.toLocaleString()}</td></tr>`).join('')}</tbody></table></div></section>
+          <section class="bi-pdf-page bi-pdf-page-two"><section class="bi-bottom-grid"><section class="bi-table-panel"><header><div><p class="eyebrow">FILTERED SITE DETAIL</p><h2>Wind-point results and source coverage</h2></div><span>${rows.length} selected point${rows.length === 1 ? '' : 's'}</span></header><div class="bi-table-wrap"><table><thead><tr><th>Wind point</th><th>Province / region</th><th>${html(labels[state.metric]?.[0])}</th><th>Average wind</th><th>Wind range</th><th>Direction</th><th>Quality</th><th>Records</th></tr></thead><tbody>${ranked.map(row => `<tr data-point="${row.id}"><td><b>${html(row.name)}</b><small>${html(row.source_folder)} · ${html(row.source_id)}</small></td><td>${html(row.province)}<small>${html(row.region)} · ${html(row.district)}</small></td><td><b>${html(formatted(metricValue(row)))}</b></td><td>${formatWind(row.wind)}</td><td>${formatWindRange(row.minWind, row.maxWind)}</td><td>${fmt(row.direction, 1)}°</td><td>${fmt(row.quality)}%</td><td>${row.records.toLocaleString()}</td></tr>`).join('')}</tbody></table></div></section>
             <aside class="bi-insight-panel"><div class="bi-panel-body"><p class="eyebrow">REPORT INSIGHTS</p><h2>${html(state.template)}</h2><div class="bi-insight-highlight"><small>Leading wind point</small><strong>${leader ? html(leader.name) : 'No matching data'}</strong><span>${leader ? html(formatted(metricValue(leader))) : '—'}</span></div><p>${leader && lowest ? `${html(leader.name)} has the highest filtered value. ${html(lowest.name)} has the lowest at ${html(formatted(metricValue(lowest)))}; the selected-point average is ${html(formatted(meanMetric))}.` : 'Adjust the filters to include source records.'}</p><h3>Interpretation</h3><p>${html(interpretations[state.metric] || 'Values reflect the active filters and source window.')}</p><h3>Coverage and provenance</h3><ul><li>${coverage} of ${rows.length} selected points contribute records.</li><li>${sourceRecordCount.toLocaleString()} source records are represented.</li><li>Data source: ${html(sourceLabel())}.</li><li>${state.source === 'difference' ? 'Values show live-source results minus mast results; negative values mean the live result is lower.' : 'Map markers and visuals use the same selected metric and filter scope.'}</li></ul></div></aside></section>
           <section class="bi-report-notes"><article><p class="eyebrow">METHODOLOGY</p><h2>How to read this report</h2><p>The selected metric is aggregated per wind point over the latest ${state.days} available source day${state.days === 1 ? '' : 's'}. Fleet averages are weighted by record count, while minimum and maximum wind values retain their source extrema.</p></article><article><p class="eyebrow">REPORT DEFINITION</p><dl><div><dt>Template</dt><dd>${html(state.template)}</dd></div><div><dt>Visualization</dt><dd>${html(state.visualization)}</dd></div><div><dt>Map measure</dt><dd>${html(labels[state.metric]?.[0])}</dd></div><div><dt>Generated</dt><dd>${html(generatedAt)}</dd></div></dl></article></section>
           <footer class="bi-report-footer"><span>Wind Resource Assessment System</span><span>Internal analytical report · screening and operational assessment use</span><span>${html(generatedAt)}</span></footer></section>
@@ -374,6 +383,7 @@ const enhance = async () => {
     };
 
     draw();
+    subscribeWindMeasure(draw);
   } finally {
     delete host.dataset.loading;
   }

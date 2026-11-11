@@ -2,6 +2,8 @@ import './admin-console.css';
 import './admin-drilldown.css';
 import {getApiData, invalidateApiData} from './data-client';
 import {navigateApp} from './navigation';
+import {DAY_PERIODS, getDayPeriod, getDayPeriodName, setDayPeriod, subscribeDayPeriod, type DayPeriod} from './day-night';
+import {WIND_MEASURES, formatWind, formatWindRange, getWindMeasure, getWindMeasureName, setWindMeasure, subscribeWindMeasure, type WindMeasure} from './wind-measure';
 
 const API = '/api';
 const ADMIN_DATA_CACHE_MS = 60_000;
@@ -25,7 +27,11 @@ type AlertResult = {event_id: string; mode: 'simulation' | 'live'; display_time:
 const modules = [
   ['dashboard', 'Dashboard', '◫'], ['points', 'Wind points', '◉'], ['data', 'Source data', '▥'],
   ['forecast', 'Forecast model', '✦'], ['alerts', 'Outage alerts', '◒'], ['users', 'Users', '♙'],
+  ['wind_measure', 'Wind Measure', '≋'],
+  ['day_night', 'Day/Night', '◐'],
 ] as const;
+const ADMIN_MODULE_KEY = 'zetdc-admin-module';
+const adminModuleIds = new Set(modules.map(([id]) => id));
 
 const status = (value: string) => `<span class="admin-pill ${safe(value.toLowerCase())}">${safe(value)}</span>`;
 const outageReasons = [
@@ -68,27 +74,35 @@ const enhance = async () => {
   host.dataset.loading = 'true';
   try {
     const headers = {Authorization: `Bearer ${auth.t}`};
-    const [metrics, sourcePoints, initialUsers, forecast, initialRecipients, initialWorkgroups, initialPushDevices, initialAlertStatus, initialDeliveries] = await Promise.all([
-      getApiData<any>('/metrics', auth.t),
-      getApiData<Point[]>('/turbines', auth.t),
-      getApiData<AdminUser[]>('/admin/users', auth.t),
-      getApiData<any>('/predictions?days=180', auth.t),
-      getApiData<AlertRecipient[]>('/admin/alert-recipients', auth.t, ADMIN_DATA_CACHE_MS),
-      getApiData<AlertWorkgroup[]>('/admin/alert-workgroups', auth.t, ADMIN_DATA_CACHE_MS),
-      getApiData<PushDevice[]>('/admin/push-subscriptions', auth.t, ADMIN_DATA_CACHE_MS),
-      getApiData<AlertStatus>('/admin/alerts/status', auth.t, ADMIN_DATA_CACHE_MS),
-      getApiData<Delivery[]>('/admin/alerts/deliveries?limit=20', auth.t, ADMIN_DATA_CACHE_MS),
-    ]);
-    if (window.location.pathname !== '/admin') return;
-    const points: Point[] = sourcePoints;
-    let users: AdminUser[] = initialUsers;
-    let recipients: AlertRecipient[] = initialRecipients;
-    let workgroups: AlertWorkgroup[] = initialWorkgroups;
-    let pushDevices: PushDevice[] = initialPushDevices;
-    let deliveries: Delivery[] = initialDeliveries;
-    let active = 'dashboard';
+    let active = (() => {
+      try {
+        const saved = window.sessionStorage.getItem(ADMIN_MODULE_KEY) || '';
+        return adminModuleIds.has(saved as typeof modules[number][0]) ? saved : 'dashboard';
+      } catch {
+        return 'dashboard';
+      }
+    })();
+    let metrics: any = null;
+    let points: Point[] = [];
+    let users: AdminUser[] = [];
+    let forecast: any = null;
+    let recipients: AlertRecipient[] = [];
+    let workgroups: AlertWorkgroup[] = [];
+    let pushDevices: PushDevice[] = [];
+    let deliveries: Delivery[] = [];
+    let initialAlertStatus: AlertStatus = {
+      email: {provider: 'Gmail', configured: false},
+      push: {provider: 'Web Push', configured: false, public_key: '', subscribers: 0, encryption: ''},
+      sms: {provider: 'TextBee', configured: false, gateway: '', device_selected: false},
+      timezone: 'Africa/Harare', live_send_enabled: false,
+      transport: {direction: '', minimum_tls: '', certificate_validation: false, inbound_callback: false},
+    };
+    const loaded = {core: false, users: false, forecast: false, alerts: false};
+    const loading = new Set<keyof typeof loaded>();
     let dark = false;
     let collapsed = false;
+    let optionStatus = '';
+    let dayNightStatus = '';
 
     const apiRequest = async <T>(path: string, method: string, payload?: unknown): Promise<T> => {
       const response = await fetch(`${API}${path}`, {
@@ -112,6 +126,8 @@ const enhance = async () => {
           invalidateApiData('/admin/alerts/status', auth.t);
         } else if (path.startsWith('/admin/alerts/')) {
           invalidateApiData('/admin/alerts/deliveries?limit=20', auth.t);
+        } else if (path.startsWith('/admin/preferences')) {
+          invalidateApiData('/preferences', auth.t);
         }
       }
       return result;
@@ -125,20 +141,29 @@ const enhance = async () => {
       }
     };
 
+    const moduleLoadingView = (title: string, detail: string) => `<section class="admin-content-heading"><div><p class="eyebrow">ADMIN CONSOLE</p><h1>${safe(title)}</h1><p>${safe(detail)}</p></div></section><section class="admin-table-card admin-module-loading" aria-busy="true"><div class="admin-module-loading-bar"></div><b>Loading this module…</b><span>The Admin navigation remains available while its data is retrieved.</span></section>`;
+
     const dashboard = () => {
+      if (!loaded.core || !metrics) return moduleLoadingView('Administration dashboard', 'Loading the current wind-point and source summary.');
       const fleet = metrics.fleet;
       const emailRoutes = recipients.filter(item => item.active && item.email_enabled).length;
       const smsRoutes = recipients.filter(item => item.active && item.sms_enabled).length;
       const browserRoutes = pushDevices.filter(item => item.active).length;
-      return `<section class="admin-content-heading admin-dashboard-heading"><div><p class="eyebrow">MEASURED-DATA ADMINISTRATION</p><h1>Administration dashboard</h1><p>Current source, forecast, notification, and access status for the eight imported wind points.</p></div></section><section class="admin-kpi-grid"><article><small>Reporting points</small><strong>${fleet.reporting_points} / ${points.length}</strong><span>${fleet.records.toLocaleString()} latest-day records</span></article><article><small>Measured wind</small><strong>${fleet.average_wind_speed} m/s</strong><span>${fleet.min_wind_speed}–${fleet.max_wind_speed} m/s</span></article><article><small>Alert routes</small><strong>${emailRoutes + smsRoutes + browserRoutes}</strong><span>active email, SMS, and browser routes</span></article></section><section class="admin-dashboard-grid"><article class="admin-fleet-card"><div class="admin-panel-heading"><div><p class="eyebrow">SOURCE PORTFOLIO</p><h2>Wind measurement network</h2></div><button data-module="points">View points</button></div><dl><div><dt>Archive</dt><dd>${safe(metrics.source.archive)}</dd></div><div><dt>CSV files</dt><dd>${metrics.source.csv_file_count}</dd></div><div><dt>Total normalized records</dt><dd>${points.reduce((total, point) => total + point.reading_count, 0).toLocaleString()}</dd></div><div><dt>Latest observation</dt><dd>${fleet.last_reading_at.slice(0, 10)}</dd></div><div><dt>Average temperature</dt><dd>${fleet.average_temperature_c} °C</dd></div><div><dt>Average humidity</dt><dd>${fleet.average_humidity_pct}%</dd></div></dl></article><article class="admin-ai-card"><div class="admin-panel-heading"><div><p class="eyebrow">OUTAGE NOTIFICATIONS</p><h2>Email, TextBee SMS, and Web Push</h2></div><button data-module="alerts">Manage alerts</button></div><div class="admin-ai-metrics admin-alert-metrics"><div><strong>${emailRoutes}</strong><span>email routes</span></div><div><strong>${smsRoutes}</strong><span>SMS routes</span></div><div><strong>${browserRoutes}</strong><span>browser routes</span></div><div><strong>${deliveries.length}</strong><span>audit entries</span></div></div><p>Outage messages include asset unavailability, the Africa/Harare date and time, and the recorded downtime reason.</p></article></section>`;
+      const routeTotal = loaded.alerts ? emailRoutes + smsRoutes + browserRoutes : null;
+      return `<section class="admin-content-heading admin-dashboard-heading"><div><p class="eyebrow">MEASURED-DATA ADMINISTRATION</p><h1>Administration dashboard</h1><p>Current source, forecast, notification, and access status for the eight imported wind points.</p></div></section><section class="admin-kpi-grid"><article><small>Reporting points</small><strong>${fleet.reporting_points} / ${points.length}</strong><span>${fleet.records.toLocaleString()} latest-day records</span></article><article><small>Measured wind</small><strong>${formatWind(fleet.average_wind_speed)}</strong><span>${formatWindRange(fleet.min_wind_speed, fleet.max_wind_speed)}</span></article><article><small>Alert routes</small><strong>${routeTotal ?? '…'}</strong><span>${loaded.alerts ? 'active email, SMS, and browser routes' : 'open Outage alerts to load notification totals'}</span></article></section><section class="admin-dashboard-grid"><article class="admin-fleet-card"><div class="admin-panel-heading"><div><p class="eyebrow">SOURCE PORTFOLIO</p><h2>Wind measurement network</h2></div><button data-module="points">View points</button></div><dl><div><dt>Archive</dt><dd>${safe(metrics.source.archive)}</dd></div><div><dt>CSV files</dt><dd>${metrics.source.csv_file_count}</dd></div><div><dt>Total normalized records</dt><dd>${points.reduce((total, point) => total + point.reading_count, 0).toLocaleString()}</dd></div><div><dt>Latest observation</dt><dd>${fleet.last_reading_at.slice(0, 10)}</dd></div><div><dt>Average temperature</dt><dd>${fleet.average_temperature_c} °C</dd></div><div><dt>Average humidity</dt><dd>${fleet.average_humidity_pct}%</dd></div></dl></article><article class="admin-ai-card"><div class="admin-panel-heading"><div><p class="eyebrow">OUTAGE NOTIFICATIONS</p><h2>Email, TextBee SMS, and Web Push</h2></div><button data-module="alerts">Manage alerts</button></div><div class="admin-ai-metrics admin-alert-metrics"><div><strong>${loaded.alerts ? emailRoutes : '…'}</strong><span>email routes</span></div><div><strong>${loaded.alerts ? smsRoutes : '…'}</strong><span>SMS routes</span></div><div><strong>${loaded.alerts ? browserRoutes : '…'}</strong><span>browser routes</span></div><div><strong>${loaded.alerts ? deliveries.length : '…'}</strong><span>audit entries</span></div></div><p>Outage messages include asset unavailability, the Africa/Harare date and time, and the recorded downtime reason.</p></article></section>`;
     };
 
-    const pointTable = () => `<section class="admin-content-heading"><div><p class="eyebrow">SOURCE REGISTER</p><h1>Wind-point management</h1><p>Identity and latest measurement status from all eight archive folders.</p></div></section><section class="admin-table-card"><table><thead><tr><th>Wind point</th><th>Folder / logger</th><th>Records</th><th>Measured wind</th><th>Latest record</th><th>Status</th></tr></thead><tbody>${points.map(point => `<tr><td><b>${safe(point.name)}</b><small>${safe(point.locality)}</small></td><td>${safe(point.source_folder)}<small>${safe(point.source_id)}</small></td><td>${point.reading_count.toLocaleString()}</td><td>${fmt(point.average_wind_speed)} m/s</td><td>${point.last_reading_at.slice(0, 16).replace('T', ' ')}</td><td>${status(point.status)}</td></tr>`).join('')}</tbody></table></section>`;
-    const dataView = () => `<section class="admin-content-heading"><div><p class="eyebrow">DATA PROVENANCE</p><h1>Source-data administration</h1><p>Import coverage, transformations, duplicates, and measurement provenance.</p></div></section><section class="admin-card-grid"><article><small>Source archive</small><strong>${safe(metrics.source.archive)}</strong><span>SHA-256 ${safe(metrics.source.sha256.slice(0, 12))}…</span></article><article><small>Folders / CSV files</small><strong>${metrics.source.folder_count} / ${metrics.source.csv_file_count}</strong><span>validated during import</span></article><article><small>Normalized readings</small><strong>${points.reduce((total, point) => total + point.reading_count, 0).toLocaleString()}</strong><span>${points.reduce((total, point) => total + point.source_file_count, 0)} source files</span></article></section><section class="admin-table-card"><table><thead><tr><th>Folder</th><th>Logger</th><th>First record</th><th>Last record</th><th>CSV files</th><th>Duplicate logger</th></tr></thead><tbody>${points.map(point => `<tr><td>${safe(point.source_folder)}</td><td>${safe(point.source_id)}</td><td>${point.first_reading_at.slice(0, 10)}</td><td>${point.last_reading_at.slice(0, 10)}</td><td>${point.source_file_count}</td><td>${point.shared_logger_folders.length ? `Shared with ${safe(point.shared_logger_folders.join(', '))}` : 'No'}</td></tr>`).join('')}</tbody></table></section>`;
-    const forecastView = () => `<section class="admin-content-heading"><div><p class="eyebrow">MODEL PROVENANCE</p><h1>Forecast administration</h1><p>The forecast now retrains from the current imported dataset on every API process start.</p></div></section><section class="admin-card-grid"><article><small>Model version</small><strong>${safe(forecast.model_version)}</strong><span>transparent baseline</span></article><article><small>Training points</small><strong>${forecast.training.wind_points}</strong><span>all wind points</span></article><article><small>Daily site records</small><strong>${forecast.training.daily_site_records}</strong><span>aggregated measurements</span></article><article><small>Backtest MAE</small><strong>${forecast.backtest_mae} m/s</strong><span>holdout error</span></article></section><section class="admin-workspace-card"><div><p class="eyebrow">MODEL BASIS</p><h2>Measured weekday profile</h2><p>${safe(forecast.model_basis)}. Forecasts begin ${safe(forecast.training.forecast_start)}, after the latest imported observation on ${safe(forecast.training.latest_observation)}.</p></div><div class="admin-action-grid"><button data-route="/predictions">Open predictions<span>→</span></button><button data-route="/reports/analytics">Review analytics<span>→</span></button></div></section>`;
-    const usersView = () => `<section class="admin-content-heading"><div><p class="eyebrow">IDENTITY AND ACCESS</p><h1>User management</h1><p>Backend user records; independent of wind telemetry imports.</p></div><button data-action="create-user">Create user</button></section><section class="admin-user-summary"><article><small>Total users</small><strong>${users.length}</strong><span>directory records</span></article><article><small>Active users</small><strong>${users.filter(user => user.status === 'Active').length}</strong><span>enabled accounts</span></article></section><section class="admin-table-card"><table><thead><tr><th>User</th><th>Employee no.</th><th>Department</th><th>Role</th><th>Status</th><th>Last login</th></tr></thead><tbody>${users.map(user => `<tr><td><b>${safe(user.name)}</b><small>${safe(user.email)}</small></td><td>${safe(user.ec_number)}</td><td>${safe(user.department || '—')}</td><td>${safe(user.role)}</td><td>${status(user.status)}</td><td>${safe(user.last_login)}</td></tr>`).join('')}</tbody></table></section>`;
+    const pointTable = () => loaded.core ? `<section class="admin-content-heading"><div><p class="eyebrow">SOURCE REGISTER</p><h1>Wind-point management</h1><p>Identity and latest measurement status from all eight archive folders.</p></div></section><section class="admin-table-card"><table><thead><tr><th>Wind point</th><th>Folder / logger</th><th>Records</th><th>Measured wind</th><th>Latest record</th><th>Status</th></tr></thead><tbody>${points.map(point => `<tr><td><b>${safe(point.name)}</b><small>${safe(point.locality)}</small></td><td>${safe(point.source_folder)}<small>${safe(point.source_id)}</small></td><td>${point.reading_count.toLocaleString()}</td><td>${formatWind(point.average_wind_speed)}</td><td>${point.last_reading_at.slice(0, 16).replace('T', ' ')}</td><td>${status(point.status)}</td></tr>`).join('')}</tbody></table></section>` : moduleLoadingView('Wind-point management', 'Loading the wind-point register.');
+    const dataView = () => loaded.core && metrics ? `<section class="admin-content-heading"><div><p class="eyebrow">DATA PROVENANCE</p><h1>Source-data administration</h1><p>Import coverage, transformations, duplicates, and measurement provenance.</p></div></section><section class="admin-card-grid"><article><small>Source archive</small><strong>${safe(metrics.source.archive)}</strong><span>SHA-256 ${safe(metrics.source.sha256.slice(0, 12))}…</span></article><article><small>Folders / CSV files</small><strong>${metrics.source.folder_count} / ${metrics.source.csv_file_count}</strong><span>validated during import</span></article><article><small>Normalized readings</small><strong>${points.reduce((total, point) => total + point.reading_count, 0).toLocaleString()}</strong><span>${points.reduce((total, point) => total + point.source_file_count, 0)} source files</span></article></section><section class="admin-table-card"><table><thead><tr><th>Folder</th><th>Logger</th><th>First record</th><th>Last record</th><th>CSV files</th><th>Duplicate logger</th></tr></thead><tbody>${points.map(point => `<tr><td>${safe(point.source_folder)}</td><td>${safe(point.source_id)}</td><td>${point.first_reading_at.slice(0, 10)}</td><td>${point.last_reading_at.slice(0, 10)}</td><td>${point.source_file_count}</td><td>${point.shared_logger_folders.length ? `Shared with ${safe(point.shared_logger_folders.join(', '))}` : 'No'}</td></tr>`).join('')}</tbody></table></section>` : moduleLoadingView('Source-data administration', 'Loading source provenance and point coverage.');
+    const forecastView = () => loaded.forecast && forecast ? `<section class="admin-content-heading"><div><p class="eyebrow">MODEL PROVENANCE</p><h1>Forecast administration</h1><p>The forecast now retrains from the current imported dataset on every API process start.</p></div></section><section class="admin-card-grid"><article><small>Model version</small><strong>${safe(forecast.model_version)}</strong><span>transparent baseline</span></article><article><small>Training points</small><strong>${forecast.training.wind_points}</strong><span>all wind points</span></article><article><small>Daily site records</small><strong>${forecast.training.daily_site_records}</strong><span>aggregated measurements</span></article><article><small>Backtest MAE</small><strong>${formatWind(forecast.backtest_mae, 3)}</strong><span>holdout error</span></article></section><section class="admin-workspace-card"><div><p class="eyebrow">MODEL BASIS</p><h2>Measured weekday profile</h2><p>${safe(forecast.model_basis)}. Forecasts begin ${safe(forecast.training.forecast_start)}, after the latest imported observation on ${safe(forecast.training.latest_observation)}.</p></div><div class="admin-action-grid"><button data-route="/predictions">Open predictions<span>→</span></button><button data-route="/reports/analytics">Review analytics<span>→</span></button></div></section>` : moduleLoadingView('Forecast administration', 'Loading forecast provenance only for this tab.');
+    const usersView = () => loaded.users ? `<section class="admin-content-heading"><div><p class="eyebrow">IDENTITY AND ACCESS</p><h1>User management</h1><p>Backend user records; independent of wind telemetry imports.</p></div><button data-action="create-user">Create user</button></section><section class="admin-user-summary"><article><small>Total users</small><strong>${users.length}</strong><span>directory records</span></article><article><small>Active users</small><strong>${users.filter(user => user.status === 'Active').length}</strong><span>enabled accounts</span></article></section><section class="admin-table-card"><table><thead><tr><th>User</th><th>Employee no.</th><th>Department</th><th>Role</th><th>Status</th><th>Last login</th></tr></thead><tbody>${users.map(user => `<tr><td><b>${safe(user.name)}</b><small>${safe(user.email)}</small></td><td>${safe(user.ec_number)}</td><td>${safe(user.department || '—')}</td><td>${safe(user.role)}</td><td>${status(user.status)}</td><td>${safe(user.last_login)}</td></tr>`).join('')}</tbody></table></section>` : moduleLoadingView('User management', 'Loading the administrator directory.');
+
+    const windMeasureView = () => `<section class="admin-content-heading"><div><p class="eyebrow">SYSTEM-WIDE WIND UNITS</p><h1>Wind Measure</h1><p>Choose how wind measurements are presented throughout the system. Source data and calculations remain in m/s for accuracy.</p></div></section><section class="admin-options-card"><div class="admin-option-copy"><small>CURRENT MEASURE</small><h2>${safe(getWindMeasureName())}</h2><p>This selection applies to summary cards, maps, reports, analytics, history, predictions, administration, and exported files.</p></div><fieldset class="admin-wind-measures"><legend>Wind Measure</legend>${WIND_MEASURES.map(measure => `<label class="${measure.id === getWindMeasure() ? 'selected' : ''}"><input type="radio" name="wind_measure" value="${measure.id}" ${measure.id === getWindMeasure() ? 'checked' : ''}><span><b>${safe(measure.name)}</b><small>${safe(measure.unit)}</small></span><i>${measure.id === getWindMeasure() ? '✓' : ''}</i></label>`).join('')}</fieldset><div class="admin-option-performance"><b>Fast system-wide conversion</b><span>One cached multiplication factor is applied only when a value is displayed or exported. No source records, forecasts, or map datasets are recalculated.</span></div>${optionStatus ? `<p class="admin-option-status" role="status">${safe(optionStatus)}</p>` : ''}</section>`;
+
+    const dayNightView = () => `<section class="admin-content-heading"><div><p class="eyebrow">SYSTEM-WIDE READING PERIOD</p><h1>Day/Night</h1><p>Choose which local-time readings are used throughout the system. Full Day is the default and includes every reading.</p></div></section><section class="admin-options-card"><div class="admin-option-copy"><small>CURRENT PERIOD</small><h2>${safe(getDayPeriodName())}</h2><p>The selected period controls averages, summary cards, fleet and wind maps, reports, analytics, history, predictions, administration, and exports.</p></div><fieldset class="admin-wind-measures admin-day-periods"><legend>Reading period</legend>${DAY_PERIODS.map(period => `<label class="${period.id === getDayPeriod() ? 'selected' : ''}"><input type="radio" name="day_period" value="${period.id}" ${period.id === getDayPeriod() ? 'checked' : ''}><span><b>${safe(period.name)}</b><small>${safe(period.hours)} · ${safe(period.description)}</small></span><i>${period.id === getDayPeriod() ? '✓' : ''}</i></label>`).join('')}</fieldset><div class="admin-option-performance"><b>Cached system-wide filtering</b><span>Day, night, and full-day aggregates are cached centrally. Modules receive compact filtered results instead of rescanning the archive in the browser.</span></div>${dayNightStatus ? `<p class="admin-option-status" role="status">${safe(dayNightStatus)}</p>` : ''}</section>`;
 
     const alertView = () => {
+      if (!loaded.alerts) return moduleLoadingView('Wind-asset outage alerts', 'Loading recipients, providers, subscriptions, and delivery activity only for this tab.');
       const activeRecipients = recipients.filter(item => item.active);
       const activePushDevices = pushDevices.filter(item => item.active);
       const activeSmsRoutes = activeRecipients.filter(item => item.sms_enabled).length;
@@ -169,12 +194,79 @@ const enhance = async () => {
         <section class="admin-table-card admin-delivery-table"><div class="admin-table-heading"><div><p class="eyebrow">DELIVERY AUDIT</p><h2>Recent tests and alerts</h2></div></div><table><thead><tr><th>Recipient / asset</th><th>Channel</th><th>Destination</th><th>Time</th><th>Result</th></tr></thead><tbody>${auditRows}</tbody></table></section>`;
     };
 
+    const views: Record<string, () => string> = {dashboard, points: pointTable, data: dataView, forecast: forecastView, alerts: alertView, users: usersView, wind_measure: windMeasureView, day_night: dayNightView};
+    const activeView = () => (views[active] || dashboard)();
+    const healthContent = () => loaded.core && metrics
+      ? `<span class="good-dot"></span> Source data connected · ${points.length} points · ${metrics.source.csv_file_count} CSV files`
+      : '<span class="good-dot"></span> Admin Console ready · module data loads on demand';
+
+    const renderBody = () => {
+      const body = host.querySelector<HTMLElement>('.admin-body');
+      if (!body) return;
+      body.innerHTML = activeView();
+      const health = host.querySelector<HTMLElement>('.admin-health');
+      if (health) health.innerHTML = healthContent();
+      host.querySelectorAll<HTMLElement>('[data-module]').forEach(button => {
+        button.classList.toggle('active', button.dataset.module === active);
+      });
+      bind();
+    };
+
     const render = () => {
-      const views: Record<string, () => string> = {dashboard, points: pointTable, data: dataView, forecast: forecastView, alerts: alertView, users: usersView};
-      const view = (views[active] || dashboard)();
-      host!.innerHTML = `<section class="admin-console ${collapsed ? 'collapsed' : ''} ${dark ? 'admin-dark' : ''}"><aside class="admin-side"><div class="admin-side-brand"><span>ADMIN CONSOLE</span><button data-action="collapse" aria-label="Collapse admin navigation">☰</button></div><nav>${modules.map(([id, label, icon]) => `<button class="${active === id ? 'active' : ''}" data-module="${id}"><i>${icon}</i><span>${label}</span></button>`).join('')}</nav></aside><section class="admin-main"><header class="admin-topbar"><label class="admin-search">⌕<input placeholder="Search modules" disabled></label><div class="admin-top-actions"><button data-action="theme" aria-label="Toggle colour theme">${dark ? '☀' : '◐'}</button><button class="admin-profile"><i>FM</i><span>Farai Makova<small>System Administrator</small></span></button></div></header><div class="admin-health"><span class="good-dot"></span> Source data connected · ${points.length} points · ${metrics.source.csv_file_count} CSV files</div><main class="admin-body">${view}</main></section></section>`;
+      const view = activeView();
+      host!.innerHTML = `<section class="admin-console ${collapsed ? 'collapsed' : ''} ${dark ? 'admin-dark' : ''}"><aside class="admin-side"><div class="admin-side-brand"><span>ADMIN CONSOLE</span><button data-action="collapse" aria-label="Collapse admin navigation">☰</button></div><nav>${modules.map(([id, label, icon]) => `<button class="${active === id ? 'active' : ''}" data-module="${id}"><i>${icon}</i><span>${label}</span></button>`).join('')}</nav></aside><section class="admin-main"><header class="admin-topbar"><label class="admin-search">⌕<input placeholder="Search modules" disabled></label><div class="admin-top-actions"><button data-action="theme" aria-label="Toggle colour theme">${dark ? '☀' : '◐'}</button><button class="admin-profile"><i>FM</i><span>Farai Makova<small>System Administrator</small></span></button></div></header><div class="admin-health">${healthContent()}</div><main class="admin-body">${view}</main></section></section>`;
       host!.dataset.enhanced = 'true';
       bind();
+    };
+
+    const loadGroup = async (group: keyof typeof loaded) => {
+      if (loaded[group] || loading.has(group)) return;
+      loading.add(group);
+      try {
+        if (group === 'core') {
+          [metrics, points] = await Promise.all([
+            getApiData<any>('/metrics', auth.t),
+            getApiData<Point[]>('/turbines', auth.t),
+          ]);
+        } else if (group === 'users') {
+          users = await getApiData<AdminUser[]>('/admin/users', auth.t);
+        } else if (group === 'forecast') {
+          forecast = await getApiData<any>('/predictions?days=180', auth.t);
+        } else {
+          [recipients, workgroups, pushDevices, initialAlertStatus, deliveries] = await Promise.all([
+            getApiData<AlertRecipient[]>('/admin/alert-recipients', auth.t, ADMIN_DATA_CACHE_MS),
+            getApiData<AlertWorkgroup[]>('/admin/alert-workgroups', auth.t, ADMIN_DATA_CACHE_MS),
+            getApiData<PushDevice[]>('/admin/push-subscriptions', auth.t, ADMIN_DATA_CACHE_MS),
+            getApiData<AlertStatus>('/admin/alerts/status', auth.t, ADMIN_DATA_CACHE_MS),
+            getApiData<Delivery[]>('/admin/alerts/deliveries?limit=20', auth.t, ADMIN_DATA_CACHE_MS),
+          ]);
+        }
+        loaded[group] = true;
+        if (document.contains(host)) renderBody();
+      } catch (error) {
+        if (document.contains(host)) {
+          const message = error instanceof Error ? error.message : 'Module data could not be loaded.';
+          const target = host.querySelector<HTMLElement>('.admin-module-loading span');
+          if (target) target.textContent = message;
+        }
+      } finally {
+        loading.delete(group);
+      }
+    };
+
+    const loadModule = (module: string) => {
+      if (module === 'dashboard') {
+        void loadGroup('core');
+      } else if (module === 'points' || module === 'data') {
+        void loadGroup('core');
+      } else if (module === 'forecast') {
+        void loadGroup('forecast');
+      } else if (module === 'alerts') {
+        void loadGroup('core');
+        void loadGroup('alerts');
+      } else if (module === 'users') {
+        void loadGroup('users');
+      }
     };
 
     const closeableModal = (html: string) => {
@@ -227,10 +319,46 @@ const enhance = async () => {
     };
 
     const bind = () => {
-      host!.querySelectorAll<HTMLElement>('[data-module]').forEach(button => button.onclick = () => { active = button.dataset.module || 'dashboard'; render(); });
+      host!.querySelectorAll<HTMLElement>('[data-module]').forEach(button => button.onclick = () => {
+        active = button.dataset.module || 'dashboard';
+        try { window.sessionStorage.setItem(ADMIN_MODULE_KEY, active); } catch { /* In-memory navigation still works. */ }
+        renderBody();
+        loadModule(active);
+      });
       host!.querySelectorAll<HTMLButtonElement>('[data-route]').forEach(button => button.onclick = () => navigateApp(button.dataset.route || '/'));
       host!.querySelector<HTMLButtonElement>('[data-action="collapse"]')!.onclick = () => { collapsed = !collapsed; render(); };
       host!.querySelector<HTMLButtonElement>('[data-action="theme"]')!.onclick = () => { dark = !dark; render(); };
+      host!.querySelectorAll<HTMLInputElement>('[name="wind_measure"]').forEach(input => input.onchange = async () => {
+        const measure = input.value as WindMeasure;
+        host!.querySelectorAll<HTMLInputElement>('[name="wind_measure"]').forEach(item => { item.disabled = true; });
+        optionStatus = 'Saving system preference…';
+        try {
+          const saved = await apiRequest<{wind_measure: WindMeasure}>('/admin/preferences', 'PUT', {wind_measure: measure});
+          optionStatus = `${WIND_MEASURES.find(item => item.id === saved.wind_measure)?.name || 'Wind measure'} now applies across the system.`;
+          setWindMeasure(saved.wind_measure);
+        } catch (error) {
+          optionStatus = error instanceof Error ? error.message : 'Wind measure could not be saved.';
+          renderBody();
+        }
+      });
+      host!.querySelectorAll<HTMLInputElement>('[name="day_period"]').forEach(input => input.onchange = async () => {
+        const period = input.value as DayPeriod;
+        host!.querySelectorAll<HTMLInputElement>('[name="day_period"]').forEach(item => { item.disabled = true; });
+        dayNightStatus = 'Saving system preference…';
+        try {
+          const saved = await apiRequest<{wind_measure: WindMeasure; day_period: DayPeriod}>('/admin/preferences', 'PUT', {day_period: period});
+          dayNightStatus = `${DAY_PERIODS.find(item => item.id === saved.day_period)?.name || 'Reading period'} now applies across the system.`;
+          loaded.core = false;
+          loaded.forecast = false;
+          metrics = null;
+          points = [];
+          forecast = null;
+          setDayPeriod(saved.day_period);
+        } catch (error) {
+          dayNightStatus = error instanceof Error ? error.message : 'Day/night preference could not be saved.';
+          renderBody();
+        }
+      });
 
       host!.querySelector<HTMLButtonElement>('[data-action="create-user"]')?.addEventListener('click', () => {
         const modal = closeableModal(userModal());
@@ -430,6 +558,9 @@ const enhance = async () => {
       });
     };
     render();
+    loadModule(active);
+    subscribeWindMeasure(renderBody);
+    subscribeDayPeriod(renderBody);
   } finally {
     delete host.dataset.loading;
   }

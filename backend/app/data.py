@@ -10,6 +10,8 @@ from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 
+from .day_period import filter_readings, normalise_day_period
+
 DATASET = Path(__file__).resolve().parents[1] / "data" / "wind_points.json.gz"
 GIS_DIR = Path(__file__).resolve().parents[1] / "data" / "gis"
 
@@ -181,7 +183,17 @@ def turbines():
     return [dict(asset) for asset in TURBINES]
 
 
-def recent_readings(days: int):
+@lru_cache(maxsize=3)
+def readings_by_day_period(day_period: str):
+    """Return the static mast archive grouped for one cached display period."""
+    period = normalise_day_period(day_period)
+    return {
+        turbine_id: filter_readings(rows, period)
+        for turbine_id, rows in READINGS_BY_TURBINE.items()
+    }
+
+
+def recent_readings(days: int, day_period: str = "full_day"):
     """Return each point's own latest N-day window.
 
     The supplied folders stop on different dates, so a single fleet-wide cutoff
@@ -189,14 +201,18 @@ def recent_readings(days: int):
     """
     window = timedelta(days=max(1, min(days, 90)))
     result = []
-    for rows in READINGS_BY_TURBINE.values():
+    period_rows = readings_by_day_period(day_period)
+    for turbine_id in READINGS_BY_TURBINE:
+        rows = period_rows[turbine_id]
+        if not rows:
+            continue
         latest = datetime.fromisoformat(rows[-1]["timestamp"])
         cutoff = latest - window
         result.extend(reading for reading in rows if datetime.fromisoformat(reading["timestamp"]) >= cutoff)
     return sorted(result, key=lambda item: (item["timestamp"], item["turbine_id"]))
 
 
-def daily_summaries_for(readings_by_turbine, days: int):
+def daily_summaries_for(readings_by_turbine, days: int, day_period: str = "full_day"):
     """Return compact per-point daily aggregates for interactive analytics.
 
     Sending raw 10-minute logger samples made the analytics screens download the
@@ -209,7 +225,9 @@ def daily_summaries_for(readings_by_turbine, days: int):
     )
     result = []
     day_count = max(1, min(days, 90))
-    for turbine_id, rows in readings_by_turbine.items():
+    period = normalise_day_period(day_period)
+    for turbine_id, source_rows in readings_by_turbine.items():
+        rows = filter_readings(source_rows, period)
         grouped = defaultdict(list)
         for reading in rows:
             grouped[reading["timestamp"][:10]].append(reading)
@@ -236,9 +254,9 @@ def daily_summaries_for(readings_by_turbine, days: int):
     return sorted(result, key=lambda item: (item["date"], item["turbine_id"]))
 
 
-@lru_cache(maxsize=4)
-def daily_summaries(days: int):
-    return daily_summaries_for(READINGS_BY_TURBINE, days)
+@lru_cache(maxsize=12)
+def daily_summaries(days: int, day_period: str = "full_day"):
+    return daily_summaries_for(READINGS_BY_TURBINE, days, day_period)
 
 
 def monthly_history_for(readings, turbine_assets):
@@ -418,23 +436,24 @@ def monthly_history_for(readings, turbine_assets):
     }
 
 
-@lru_cache(maxsize=1)
-def monthly_history():
-    return monthly_history_for(ALL_READINGS, TURBINES)
+@lru_cache(maxsize=3)
+def monthly_history(day_period: str = "full_day"):
+    return monthly_history_for(filter_readings(ALL_READINGS, day_period), TURBINES)
 
 
-@lru_cache(maxsize=1)
-def latest_reported_month():
+@lru_cache(maxsize=3)
+def latest_reported_month(day_period: str = "full_day"):
     """Return the most recent month containing mast observations.
 
     Build only the latest month here. The complete History archive is much
     larger and should be assembled only when the History page requests it.
     """
-    if not ALL_READINGS:
+    period_readings = filter_readings(ALL_READINGS, day_period)
+    if not period_readings:
         return None
-    latest_key = max(reading["timestamp"][:7] for reading in ALL_READINGS)
+    latest_key = max(reading["timestamp"][:7] for reading in period_readings)
     months = monthly_history_for(
-        (reading for reading in ALL_READINGS if reading["timestamp"].startswith(latest_key)),
+        (reading for reading in period_readings if reading["timestamp"].startswith(latest_key)),
         TURBINES,
     )["months"]
     return months[-1] if months else None

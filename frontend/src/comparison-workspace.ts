@@ -1,6 +1,7 @@
 import './comparison-workspace.css';
 import {getApiData} from './data-client';
 import {navigateApp} from './navigation';
+import {convertWind, formatWind, formatWindRange, getWindUnit, subscribeWindMeasure} from './wind-measure';
 
 const API = '/api';
 const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
@@ -37,6 +38,10 @@ const dispose = () => {
 const enhance = async () => {
   if (window.location.pathname !== '/reports/compare') return;
   const host = document.querySelector<HTMLElement>('.workspace .comparison-host');
+  if (host?.dataset.scopeStale === 'true') {
+    delete host.dataset.enhanced;
+    delete host.dataset.scopeStale;
+  }
   if (!host || host.dataset.loading || host.dataset.enhanced) return;
   host.dataset.loading = 'true';
   try {
@@ -98,9 +103,11 @@ const enhance = async () => {
       };
       return {...values, value: values[state.metric as keyof typeof values]};
     };
-    const unit = () => metrics.find(([key]) => key === state.metric)?.[2] || '';
+    const isWindMetric = () => ['wind', 'minimum', 'maximum'].includes(state.metric);
+    const unit = () => isWindMetric() ? getWindUnit() : metrics.find(([key]) => key === state.metric)?.[2] || '';
     const label = () => metrics.find(([key]) => key === state.metric)?.[1] || '';
-    const shown = (value: number) => `${format(value, state.metric === 'density' ? 4 : 2)} ${unit()}`;
+    const displayValue = (value: number) => isWindMetric() ? convertWind(value) : value;
+    const shown = (value: number) => `${format(displayValue(value), state.metric === 'density' ? 4 : 2)} ${unit()}`;
 
     const draw = () => {
       const available = choices();
@@ -114,7 +121,7 @@ const enhance = async () => {
       const percentage = first.value ? variance / Math.abs(first.value) * 100 : 0;
       const max = Math.max(Math.abs(first.value), Math.abs(second.value), 1);
       host!.classList.remove('loading');
-      const profile = (point: Point, data: ReturnType<typeof valueFor>, role: string) => `<article class="compare-profile"><header><span>${role}</span><b class="operational">measured</b></header><h3>${point.name}</h3><p>${point.region} · ${point.district || point.locality || 'Zimbabwe'}</p><dl><div><dt>Selected metric</dt><dd>${shown(data.value)}</dd></div><div><dt>Average wind</dt><dd>${format(data.wind)} m/s</dd></div><div><dt>Wind range</dt><dd>${format(data.minimum)}–${format(data.maximum)} m/s</dd></div><div><dt>Wind direction</dt><dd>${format(data.direction, 1)}°</dd></div><div><dt>Air density</dt><dd>${format(data.density, 4)} kg/m3</dd></div><div><dt>Temperature</dt><dd>${format(data.temperature)} °C</dd></div><div><dt>Data availability</dt><dd>${format(data.availability)}%</dd></div><div><dt>Data quality</dt><dd>${format(data.quality)}%</dd></div><div><dt>Records</dt><dd>${data.records.toLocaleString()}</dd></div></dl></article>`;
+      const profile = (point: Point, data: ReturnType<typeof valueFor>, role: string) => `<article class="compare-profile"><header><span>${role}</span><b class="operational">measured</b></header><h3>${point.name}</h3><p>${point.region} · ${point.district || point.locality || 'Zimbabwe'}</p><dl><div><dt>Selected metric</dt><dd>${shown(data.value)}</dd></div><div><dt>Average wind</dt><dd>${formatWind(data.wind)}</dd></div><div><dt>Wind range</dt><dd>${formatWindRange(data.minimum, data.maximum)}</dd></div><div><dt>Wind direction</dt><dd>${format(data.direction, 1)}°</dd></div><div><dt>Air density</dt><dd>${format(data.density, 4)} kg/m3</dd></div><div><dt>Temperature</dt><dd>${format(data.temperature)} °C</dd></div><div><dt>Data availability</dt><dd>${format(data.availability)}%</dd></div><div><dt>Data quality</dt><dd>${format(data.quality)}%</dd></div><div><dt>Records</dt><dd>${data.records.toLocaleString()}</dd></div></dl></article>`;
       host!.innerHTML = `<section class="comparison-workspace ${state.theme ? 'compare-dark' : ''}"><header class="compare-title"><div><button class="compare-back" data-action="back">← Back to Reports</button><p class="eyebrow">MEASURED SITE COMPARISON</p><h1>Comparison workspace</h1><p>All values recalculate from each point's own latest source-data window.</p></div><div><button data-action="theme">${state.theme ? '☀ Light' : '◐ Dark'}</button><button data-action="export">Export CSV</button></div></header><section class="compare-filters"><label>Data source<select data-state="source"><option value="zetdc" ${state.source === 'zetdc' ? 'selected' : ''}>Wind Masts</option><option value="live" ${state.source === 'live' ? 'selected' : ''}>Live Wind Maps Data</option><option value="difference" ${state.source === 'difference' ? 'selected' : ''}>Live minus Wind Masts</option></select></label><label>Comparison type<select data-state="type"><option>Wind point versus wind point</option><option>Region versus region</option></select></label><label>Primary<select data-state="primary">${available.map(point => `<option value="${point.id}" ${String(point.id) === state.primary ? 'selected' : ''}>${point.name}</option>`).join('')}</select></label><label>Comparison<select data-state="comparison">${available.map(point => `<option value="${point.id}" ${String(point.id) === state.comparison ? 'selected' : ''}>${point.name}</option>`).join('')}</select></label><label>Latest source window<select data-state="period">${[1, 7, 30, 90].map(days => `<option value="${days}" ${days === state.period ? 'selected' : ''}>${days} day${days === 1 ? '' : 's'}</option>`).join('')}</select></label><label>Measure<select data-state="metric">${metrics.map(([key, name]) => `<option value="${key}" ${key === state.metric ? 'selected' : ''}>${name}</option>`).join('')}</select></label><button class="compare-show" data-action="apply">Apply comparison</button></section><div class="compare-context"><b>${sourceLabel()}</b><span>${state.period} latest days per point · ${label()}</span><i>${first.records + second.records} imported records</i></div><section class="compare-kpis"><article><small>${primary.name}</small><strong>${shown(first.value)}</strong><span>Primary measured result</span></article><article><small>${comparison.name}</small><strong>${shown(second.value)}</strong><span>Comparison measured result</span></article><article><small>Absolute variance</small><strong>${variance >= 0 ? '+' : ''}${shown(variance)}</strong><span>${percentage >= 0 ? '+' : ''}${format(percentage)}% versus primary</span></article><article><small>Data coverage</small><strong>${first.records + second.records}</strong><span>source records compared</span></article></section><section class="compare-main-grid"><section class="compare-chart-card"><header><div><p class="eyebrow">SIDE-BY-SIDE RESULT</p><h2>${label()}</h2><span>Y-axis: ${unit()}</span></div></header><div class="compare-bars"><article><i style="height:${Math.max(8, Math.abs(first.value) / max * 100)}%"></i><b>${primary.name}</b><span>${shown(first.value)}</span></article><article><i style="height:${Math.max(8, Math.abs(second.value) / max * 100)}%"></i><b>${comparison.name}</b><span>${shown(second.value)}</span></article></div></section><aside class="compare-findings"><p class="eyebrow">AUTOMATIC FINDING</p><h2>Measured variance</h2><p>${comparison.name} is ${format(Math.abs(percentage))}% ${variance >= 0 ? 'higher' : 'lower'} than ${primary.name} for ${label().toLowerCase()}.</p><p>This is a descriptive comparison of imported mast observations and Open-Meteo live wind conditions.</p></aside></section><section class="compare-profiles">${profile(primary, first, 'PRIMARY POINT')}${profile(comparison, second, 'COMPARISON POINT')}</section></section>`;
       host!.dataset.enhanced = 'true';
       bind();
@@ -137,7 +144,7 @@ const enhance = async () => {
         if (action === 'apply') draw();
         if (action === 'export') {
           const available = choices();
-          const csv = ['data_source,site,metric,value,unit,period_days,records', ...available.map(point => { const data = valueFor(point); return `${sourceLabel()},${point.name},${label()},${data.value},${unit()},${state.period},${data.records}`; })].join('\n');
+          const csv = ['data_source,site,metric,value,unit,period_days,records', ...available.map(point => { const data = valueFor(point); return `${sourceLabel()},${point.name},${label()},${displayValue(data.value)},${unit()},${state.period},${data.records}`; })].join('\n');
           const link = document.createElement('a');
           link.href = URL.createObjectURL(new Blob([csv], {type: 'text/csv'}));
           link.download = 'wind-site-comparison.csv';
@@ -147,6 +154,7 @@ const enhance = async () => {
       });
     };
     draw();
+    subscribeWindMeasure(draw);
   } finally {
     delete host.dataset.loading;
   }

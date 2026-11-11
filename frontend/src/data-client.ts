@@ -130,6 +130,14 @@ export const clearApiCache = () => {
   removeSessionEntries(() => true);
 };
 
+if (typeof window !== 'undefined') {
+  window.addEventListener('zetdc:day-period-changed', () => {
+    clearApiCache();
+    document.querySelectorAll<HTMLElement>('.reports-host,.analytics-host,.comparison-host,.prediction-host')
+      .forEach(host => { host.dataset.scopeStale = 'true'; });
+  });
+}
+
 export const clearLiveApiCache = () => {
   const isLivePath = (path: string) => path === '/overview-summary'
     || path === '/live-wind'

@@ -6,6 +6,7 @@ from collections import defaultdict
 from math import asin, cos, radians, sin, sqrt
 
 from .data import READINGS_BY_TURBINE, gis_assignment, turbines
+from .day_period import filter_readings, normalise_day_period
 from .open_meteo import point_wind_window
 
 
@@ -77,13 +78,19 @@ def _live_forecast_rows(live_daily: list[dict]) -> list[dict]:
     ]
 
 
-def build_environment_wind_summary(latitude: float, longitude: float, live_window: dict | None = None) -> dict:
+def build_environment_wind_summary(
+    latitude: float,
+    longitude: float,
+    live_window: dict | None = None,
+    day_period: str = "full_day",
+) -> dict:
+    period = normalise_day_period(day_period)
     assets = turbines()
     nearest = min(assets, key=lambda asset: _distance_km(latitude, longitude, asset))
     distance_km = _distance_km(latitude, longitude, nearest)
     area = gis_assignment(longitude, latitude)
 
-    all_mast_rows = READINGS_BY_TURBINE[nearest["id"]]
+    all_mast_rows = filter_readings(READINGS_BY_TURBINE[nearest["id"]], period)
     latest_dates = sorted({row["timestamp"][:10] for row in all_mast_rows})[-7:]
     mast_rows = [row for row in all_mast_rows if row["timestamp"][:10] in latest_dates]
     mast_observed = _observed_stats(mast_rows)
@@ -91,7 +98,7 @@ def build_environment_wind_summary(latitude: float, longitude: float, live_windo
     live_error = None
     if live_window is None:
         try:
-            live_window = point_wind_window(latitude, longitude)
+            live_window = point_wind_window(latitude, longitude, period)
         except Exception as error:  # Preserve observed mast context when the live provider is unavailable.
             live_window = {}
             live_error = str(error)
@@ -137,5 +144,6 @@ def build_environment_wind_summary(latitude: float, longitude: float, live_windo
             "mast_model_mae": None,
             "live_available": bool(live_daily),
             "live_error": live_error,
+            "day_period": period,
         },
     }

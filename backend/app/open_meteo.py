@@ -13,6 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .data import air_density_kg_m3, wind_speed_stddev
+from .day_period import normalise_day_period, timestamp_matches_day_period
 
 
 CACHE_PATH = Path(__file__).resolve().parents[1] / "data" / "open_meteo_live_wind.json"
@@ -321,7 +322,13 @@ def _circular_mean(values: list[float]) -> float | None:
     return round(math.degrees(math.atan2(sine, cosine)) % 360, 1)
 
 
-def summarize_province_period(payload: dict, report_month: str, start_date: str, end_date: str) -> dict:
+def summarize_province_period(
+    payload: dict,
+    report_month: str,
+    start_date: str,
+    end_date: str,
+    day_period: str = "full_day",
+) -> dict:
     """Summarise cached current-month live readings for all 10 provinces."""
     period = payload.get("province_period") or {}
     matching_period = (
@@ -349,6 +356,7 @@ def summarize_province_period(payload: dict, report_month: str, start_date: str,
             for item_index, timestamp in enumerate(times)
             if start_date <= timestamp[:10] <= end_date
             and (cutoff is None or datetime.fromisoformat(timestamp) <= cutoff)
+            and timestamp_matches_day_period(timestamp, day_period)
         ]
         speeds = [
             float(raw_speeds[item_index])
@@ -385,6 +393,7 @@ def summarize_province_period(payload: dict, report_month: str, start_date: str,
         "maximum_wind_speed": round(max(all_speeds), 2) if all_speeds else None,
         "average_wind_direction": _circular_mean(all_directions),
         "records": len(all_speeds),
+        "day_period": normalise_day_period(day_period),
         "provinces": provinces,
     }
 
@@ -442,7 +451,11 @@ def live_readings(turbines: list[dict], payload: dict | None = None) -> list[dic
     return sorted(readings, key=lambda item: (item["timestamp"], item["turbine_id"]))
 
 
-def live_forecast_days(turbines: list[dict], days: int = LIVE_FORECAST_DAYS) -> dict[int, list[dict]]:
+def live_forecast_days(
+    turbines: list[dict],
+    days: int = LIVE_FORECAST_DAYS,
+    day_period: str = "full_day",
+) -> dict[int, list[dict]]:
     """Return the current Open-Meteo hourly forecast as per-site daily rows."""
     payload = cached_open_meteo(turbines)
     locations_by_id = {
@@ -458,6 +471,8 @@ def live_forecast_days(turbines: list[dict], days: int = LIVE_FORECAST_DAYS) -> 
         grouped: dict[str, list[dict]] = defaultdict(list)
         times = hourly.get("time", [])
         for row_index, timestamp in enumerate(times):
+            if not timestamp_matches_day_period(timestamp, day_period):
+                continue
             observed_on = datetime.fromisoformat(timestamp).date()
             if not (start <= observed_on < end):
                 continue
@@ -552,10 +567,16 @@ def _wind_window_summary(days: list[dict]) -> dict | None:
     }
 
 
-def _daily_wind_window(times: list[str], speeds: list[float | None], start: date, end: date) -> list[dict]:
+def _daily_wind_window(
+    times: list[str],
+    speeds: list[float | None],
+    start: date,
+    end: date,
+    day_period: str = "full_day",
+) -> list[dict]:
     grouped: dict[date, list[float]] = defaultdict(list)
     for timestamp, speed in zip(times, speeds):
-        if speed is None:
+        if speed is None or not timestamp_matches_day_period(timestamp, day_period):
             continue
         observed_on = datetime.fromisoformat(timestamp).date()
         if start <= observed_on < end:
@@ -573,8 +594,8 @@ def _daily_wind_window(times: list[str], speeds: list[float | None], start: date
     ]
 
 
-@lru_cache(maxsize=128)
-def _point_wind_window(latitude: float, longitude: float, today_key: str) -> dict:
+@lru_cache(maxsize=384)
+def _point_wind_window(latitude: float, longitude: float, today_key: str, day_period: str) -> dict:
     """Fetch a rolling observed/forecast wind window for an arbitrary map point."""
     params = {
         "latitude": latitude,
@@ -595,12 +616,13 @@ def _point_wind_window(latitude: float, longitude: float, today_key: str) -> dic
     times = hourly.get("time", [])
     speeds = hourly.get("wind_speed_10m", [])
     today = date.fromisoformat(today_key)
-    observed_daily = _daily_wind_window(times, speeds, today - timedelta(days=7), today)
-    forecast_daily = _daily_wind_window(times, speeds, today, today + timedelta(days=7))
+    observed_daily = _daily_wind_window(times, speeds, today - timedelta(days=7), today, day_period)
+    forecast_daily = _daily_wind_window(times, speeds, today, today + timedelta(days=7), day_period)
     return {
         "provider": "Open-Meteo",
         "model": "best_match",
         "height_m": 10,
+        "day_period": normalise_day_period(day_period),
         "observed": _wind_window_summary(observed_daily),
         "observed_daily": observed_daily,
         "forecast": _wind_window_summary(forecast_daily),
@@ -608,6 +630,8 @@ def _point_wind_window(latitude: float, longitude: float, today_key: str) -> dic
     }
 
 
-def point_wind_window(latitude: float, longitude: float) -> dict:
+def point_wind_window(latitude: float, longitude: float, day_period: str = "full_day") -> dict:
     """Return seven completed days and the next seven forecast days at a point."""
-    return _point_wind_window(round(latitude, 4), round(longitude, 4), _today_key())
+    return _point_wind_window(
+        round(latitude, 4), round(longitude, 4), _today_key(), normalise_day_period(day_period)
+    )
