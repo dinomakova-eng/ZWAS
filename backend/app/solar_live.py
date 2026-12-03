@@ -6,6 +6,7 @@ import json
 import time
 import urllib.parse
 import urllib.request
+from .secure_http import read_https_json
 from datetime import datetime, timezone
 from threading import Lock
 
@@ -47,8 +48,7 @@ def _request_current(coordinates: list[tuple[float, float]]) -> list[dict]:
         f"{OPEN_METEO_URL}?{urllib.parse.urlencode(params)}",
         headers={"User-Agent": "ZETDC-WTMS/1.0"},
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        payload = json.loads(response.read().decode("utf-8"))
+    payload = read_https_json(request, 30, "api.open-meteo.com")
     return payload if isinstance(payload, list) else [payload]
 
 

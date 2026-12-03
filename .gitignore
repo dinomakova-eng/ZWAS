@@ -1,8 +1,14 @@
 node_modules/
 dist/
+/public/
 __pycache__/
 .venv/
 .env
 *.pyc
 backend/data/alert_settings.json
 backend/data/system_preferences.json
+backend/data/users.sqlite3
+backend/data/users.sqlite3-*
+backend/data/users.key
+.vercel
+.env*

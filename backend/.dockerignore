@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.env*
+data/users.sqlite3*
+data/users.key
+data/alert_settings.json
+data/system_preferences.json
+tests/
+.pytest_cache/

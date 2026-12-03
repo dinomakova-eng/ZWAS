@@ -3,20 +3,21 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import ipaddress
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from threading import Lock
 from typing import Optional
-import jwt
-from fastapi import Depends, FastAPI, HTTPException
+from pathlib import Path
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
-from .identity import authenticate_ec_number
+from .identity import IdentityStore, SESSION_SECONDS, MFA_SETUP_SECONDS, totp_uri
 from .data import turbines, recent_readings, daily_summaries, daily_summaries_for, latest_reported_month, monthly_history, monthly_history_for, DATA_SOURCE, READINGS_BY_TURBINE
 from .day_period import VALID_DAY_PERIODS, filter_readings, normalise_day_period
 from .environment_wind import build_environment_wind_summary
@@ -27,13 +28,15 @@ from .open_meteo import collect_open_meteo, cached_open_meteo, current_month_per
 from .osm import reverse_osm_location
 from .solar_live import live_solar_africa, live_solar_at
 from .solar_resource import solar_resource_at
+from .secure_http import read_https_json
+from .sdi_integration import DisabledSdiIdentityProvider, SdiIdentityProvider
 from .system_preferences import VALID_WIND_MEASURES, system_preferences
 
 app = FastAPI(title="Wind Resource Assessment System API")
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"], allow_methods=["*"], allow_headers=["*"])
 app.add_middleware(GZipMiddleware, minimum_size=1_000, compresslevel=5)
-security = HTTPBearer()
-SECRET = os.getenv("JWT_SECRET", "development-secret-change-me")
+identity_store = IdentityStore()
+sdi_identity_provider: SdiIdentityProvider = DisabledSdiIdentityProvider()
 saved_reports = []
 live_refresh_lock = asyncio.Lock()
 last_forced_live_refresh: datetime | None = None
@@ -41,10 +44,84 @@ LIVE_REFRESH_COOLDOWN = timedelta(seconds=30)
 ALERT_TEST_SEND_COOLDOWN = timedelta(seconds=15)
 alert_test_send_lock = Lock()
 last_alert_test_send: dict[str, datetime] = {}
-admin_users = [
-    {"ec_number": "ze9160517", "name": "Farai Makova", "email": "farai.makova@zetdc.co.zw", "phone": "+263 77 200 0182", "department": "Renewables Operations", "position": "System Administrator", "company": "ZESA", "role": "System Administrator", "status": "Active", "last_login": "Today, 08:31", "created_date": "2025-01-12"},
-    {"ec_number": "EC-01477", "name": "Rudo Ncube", "email": "rudo.ncube@zetdc.co.zw", "phone": "+263 77 200 1477", "department": "Asset Performance", "position": "Data Analyst", "company": "ZESA", "role": "Data Analyst", "status": "Active", "last_login": "Yesterday, 16:12", "created_date": "2025-06-24"},
-]
+
+def _local_request(request: Request) -> bool:
+    try:
+        host_is_local = ipaddress.ip_address(request.url.hostname or "").is_loopback
+    except ValueError:
+        host_is_local = (request.url.hostname or "") == "localhost"
+    if not host_is_local or not request.client:
+        return False
+    try:
+        return ipaddress.ip_address(request.client.host).is_loopback
+    except ValueError:
+        return False
+
+
+def _https(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    if not os.getenv("VERCEL") and os.getenv("TRUST_PROXY_HEADERS") != "true":
+        return False
+    return request.headers.get("x-forwarded-proto", "").split(",")[0].strip() == "https"
+
+
+def _cookie_name(request: Request) -> str:
+    return "__Host-wtms-session" if _https(request) else "wtms-session"
+
+
+def _session_token(request: Request) -> str:
+    return request.cookies.get(_cookie_name(request), "")
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = ""
+    if os.getenv("VERCEL"):
+        forwarded = request.headers.get("x-vercel-forwarded-for") or request.headers.get("x-forwarded-for", "")
+    elif os.getenv("TRUST_PROXY_HEADERS") == "true":
+        forwarded = request.headers.get("x-forwarded-for", "")
+    candidate = forwarded.split(",")[0].strip() if forwarded else (request.client.host if request.client else "unknown")
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return request.client.host if request.client else "unknown"
+
+
+def _admin_mfa_test_mode(request: Request) -> bool:
+    return (os.getenv("WIND_ADMIN_MFA_TEST_MODE") == "true"
+            and not os.getenv("VERCEL") and _local_request(request))
+
+
+def _set_session(request: Request, response: Response, token: str, max_age: int = SESSION_SECONDS) -> None:
+    response.set_cookie(_cookie_name(request), token, max_age=max_age,
+                        httponly=True, secure=_https(request), samesite="strict", path="/")
+    response.headers["Cache-Control"] = "no-store"
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    if not _https(request) and not _local_request(request):
+        return Response(status_code=301, headers={"Location": str(request.url.replace(scheme="https"))})
+    if request.headers.get("content-length", "").isdigit() and int(request.headers["content-length"]) > 1_000_000:
+        return Response(status_code=413, content="Request body is too large")
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        origin = request.headers.get("origin")
+        expected_origin = f"{'https' if _https(request) else 'http'}://{request.headers.get('host')}"
+        allowed_origins = {expected_origin}
+        if _local_request(request):
+            allowed_origins.update({"http://localhost:5173", "http://127.0.0.1:5173"})
+        if origin and origin.rstrip("/") not in allowed_origins:
+            return Response(status_code=403, content="Cross-origin request denied")
+        if request.headers.get("sec-fetch-site") == "cross-site":
+            return Response(status_code=403, content="Cross-site request denied")
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Cache-Control"] = "no-store"
+    if _https(request):
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
+    return response
 
 
 def _source_meta(source: str):
@@ -59,6 +136,10 @@ def _source_meta(source: str):
         "label": "Wind Masts",
         "provider": "ZETDC",
     }
+
+
+def _harare_today_key() -> str:
+    return datetime.now(timezone(timedelta(hours=2))).date().isoformat()
 
 
 def _live_rows():
@@ -211,17 +292,28 @@ async def _daily_open_meteo_refresh():
         # provider/network outage is retried soon after the system is online.
         await asyncio.sleep(60 * 60)
 
-class Login(BaseModel): ec_number: str; password: str
+class Login(BaseModel):
+    ec_number: str = Field(min_length=2, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
+    otp: str = Field(default="", max_length=6)
+class MFAConfirmation(BaseModel):
+    code: str
+class PasswordChange(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=12, max_length=128)
 class Report(BaseModel): title: str; config: dict
 class AdminUser(BaseModel):
-    ec_number: str
-    name: str
-    email: str
-    phone: str = ""
-    department: str = ""
-    position: str = ""
-    company: str = "ZESA"
-    role: str = "Guest"
+    ec_number: str = Field(min_length=2, max_length=64)
+    name: str = Field(min_length=1, max_length=120)
+    email: str = Field(default="", max_length=254)
+    phone: str = Field(default="", max_length=80)
+    department: str = Field(default="", max_length=120)
+    position: str = Field(default="", max_length=120)
+    company: str = Field(default="ZESA", max_length=120)
+    role: str = "user"
+    password: str = Field(min_length=12, max_length=128)
+class UserState(BaseModel):
+    active: bool
 class AlertRecipient(BaseModel):
     name: str
     email: str = ""
@@ -258,15 +350,31 @@ class SystemPreferencesUpdate(BaseModel):
     wind_measure: Optional[str] = None
     day_period: Optional[str] = None
 
-def user(token: HTTPAuthorizationCredentials = Depends(security)):
-    try: return jwt.decode(token.credentials, SECRET, algorithms=["HS256"])
-    except jwt.PyJWTError: raise HTTPException(401, "Invalid session")
+def user(request: Request):
+    identity = identity_store.session(_session_token(request), allow_test_bypass=_admin_mfa_test_mode(request))
+    if not identity:
+        # The default provider is inert. A future adapter must verify the SDI
+        # session server-side before returning a profile for local mirroring.
+        profile = sdi_identity_provider.verify_request(request)
+        if profile:
+            identity = identity_store.onboard_sdi_profile(profile)
+            if profile.role == "admin" and not profile.mfa_verified and not _admin_mfa_test_mode(request):
+                raise HTTPException(403, "Administrator verification is required")
+    if not identity:
+        raise HTTPException(401, "Invalid session")
+    if identity["status"] != "Active":
+        raise HTTPException(403, "Account is disabled")
+    return {"sub": identity["ec_number"], "name": identity["name"], "role": identity["role"]}
 def admin(current=Depends(user)):
     if current["role"] != "admin": raise HTTPException(403, "Administrator access required")
     return current
 @app.on_event("startup")
 async def start_open_meteo_collector():
-    asyncio.create_task(_daily_open_meteo_refresh())
+    # Vercel Functions are request-driven and may be frozen immediately after
+    # a response. The authenticated session refresh endpoint keeps the cache
+    # current there; the hourly collector remains active for long-running hosts.
+    if not os.getenv("VERCEL"):
+        asyncio.create_task(_daily_open_meteo_refresh())
 @app.get("/health")
 def health(): return {"status": "healthy", "service": "Wind Resource Assessment System"}
 @app.get("/preferences")
@@ -283,41 +391,87 @@ def update_preferences(payload: SystemPreferencesUpdate, current=Depends(admin))
         raise HTTPException(422, "At least one preference is required")
     return system_preferences.save(changes)
 @app.post("/auth/login")
-def login(payload: Login):
-    identity = authenticate_ec_number(payload.ec_number, payload.password)
-    if not identity: raise HTTPException(401, "Invalid EC number or password")
-    claims = {"sub": identity.ec_number, "name": identity.name, "role": identity.role, "exp": datetime.now(timezone.utc) + timedelta(hours=8)}
-    return {"token": jwt.encode(claims, SECRET, algorithm="HS256"), "user": {"ec_number": identity.ec_number, "name": identity.name, "role": identity.role}}
+def login(payload: Login, request: Request, response: Response):
+    result = identity_store.authenticate(payload.ec_number, payload.password, _client_ip(request), payload.otp,
+                                         bypass_admin_mfa=_admin_mfa_test_mode(request))
+    if not result:
+        raise HTTPException(401, "Invalid credentials or verification code")
+    identity, token, secret = result
+    _set_session(request, response, token, MFA_SETUP_SECONDS if secret else SESSION_SECONDS)
+    if secret:
+        return {"mfa_setup_required": True, "secret": secret, "totp_uri": totp_uri(identity["ec_number"], secret)}
+    return {"user": identity}
+
+@app.post("/auth/mfa/confirm")
+def confirm_mfa(payload: MFAConfirmation, request: Request, response: Response):
+    result = identity_store.confirm_mfa(_session_token(request), payload.code, _client_ip(request))
+    if not result:
+        raise HTTPException(401, "Invalid verification code")
+    identity, token = result
+    _set_session(request, response, token)
+    return {"user": identity}
+
+@app.get("/auth/me")
+def current_user(current=Depends(user)):
+    return {"user": identity_store.session_user(current["sub"])}
+
+@app.post("/auth/logout")
+def logout(request: Request, response: Response):
+    token = _session_token(request)
+    if token:
+        identity_store.logout(token)
+    sdi_identity_provider.logout(request, response)
+    response.delete_cookie(_cookie_name(request), path="/")
+    response.headers["Cache-Control"] = "no-store"
+    return {"ok": True}
+
+@app.post("/auth/change-password")
+def change_password(payload: PasswordChange, request: Request, current=Depends(user)):
+    account = identity_store.session_user(current["sub"])
+    if account and account["auth_source"] == "sdi":
+        raise HTTPException(403, "Change your password in SDI")
+    try:
+        identity_store.change_password(current["sub"], payload.current_password, payload.new_password, _session_token(request))
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    return {"ok": True}
 @app.get("/turbines")
 def list_turbines(source: str = "zetdc", current=Depends(user)):
     assets = _assets_for_source(source, _active_day_period())
     for asset in assets:
         asset["status"] = alert_store.asset_state(asset["id"]) or asset.get("status", "operational")
     return assets
+@app.get("/gis/grid-infrastructure")
+def grid_infrastructure(current=Depends(user)):
+    return FileResponse(Path(__file__).resolve().parents[1] / "data" / "gis" / "zesa-grid-infrastructure.geojson.gz",
+                        media_type="application/geo+json",
+                        headers={"Cache-Control": "no-store", "Content-Encoding": "gzip"})
 @app.get("/live-wind")
 def live_wind(include_readings: bool = False, current=Depends(user)):
     payload = cached_open_meteo(turbines())
     metadata_keys = (
         "source", "provider", "provider_url", "collected_for", "collected_at",
         "observed_through", "history_days", "forecast_days", "stale",
-        "refresh_error", "province_refresh_error",
     )
+    metadata = {key: payload.get(key) for key in metadata_keys if payload.get(key) is not None}
+    if payload.get("collected_for") != _harare_today_key():
+        metadata["stale"] = True
     response = {
-        "metadata": {key: payload.get(key) for key in metadata_keys if payload.get(key) is not None},
+        "metadata": metadata,
         "stations": _assets_for_source("live", _active_day_period()),
     }
     if include_readings:
         response["readings"] = filter_readings(live_readings(turbines(), payload), _active_day_period())
     return response
 @app.post("/live-wind/refresh")
-async def refresh_live_wind(current=Depends(user)):
+async def refresh_live_wind(current=Depends(admin)):
     try:
         payload, fetched = await _refresh_live_cache(True)
     except Exception as error:
         raise HTTPException(502, "Live wind refresh failed; the last successful system snapshot is still available") from error
     refresh_error = payload.get("refresh_error") or payload.get("province_refresh_error")
     if refresh_error:
-        raise HTTPException(502, f"Live wind refresh failed: {refresh_error}")
+        raise HTTPException(502, "Live wind refresh failed; the last successful snapshot remains available")
     return {
         "status": "refreshed" if fetched else "current",
         "global": True,
@@ -427,8 +581,7 @@ def environment_wind_resource(lat: float, lon: float, current=Depends(user)):
         headers={"User-Agent": "ZETDC-WTMS/1.0"},
     )
     try:
-        with urlopen(request, timeout=12) as response:
-            payload = json.load(response)
+        payload = read_https_json(request, 12, "irena-ga.azurewebsites.net")
         wind_speed = payload["features"][0]["properties"]["GRAY_INDEX"]
         return {
             "latitude": lat,
@@ -492,14 +645,22 @@ def reports(current=Depends(user)): return saved_reports
 def save_report(report: Report, current=Depends(user)):
     item={"id":len(saved_reports)+1,"title":report.title,"config":report.config,"created_by":current["name"],"created_at":datetime.now(timezone.utc).isoformat()}; saved_reports.append(item); return item
 @app.get("/admin/users")
-def users(current=Depends(admin)): return admin_users
+def users(current=Depends(admin)): return identity_store.list_users()
 @app.post("/admin/users")
 def create_user(payload: AdminUser, current=Depends(admin)):
-    if any(item["ec_number"].lower() == payload.ec_number.lower() for item in admin_users):
-        raise HTTPException(409, "Employee number already exists")
-    item = {**payload.model_dump(), "status": "Active", "last_login": "Never", "created_date": datetime.now(timezone.utc).date().isoformat()}
-    admin_users.append(item)
-    return item
+    try:
+        return identity_store.create(payload.model_dump(), current["sub"])
+    except ValueError as error:
+        raise HTTPException(409 if "already exists" in str(error) else 422, str(error)) from error
+
+@app.patch("/admin/users/{username}")
+def update_user_state(username: str, payload: UserState, current=Depends(admin)):
+    try:
+        return identity_store.set_active(username, payload.active, current["sub"])
+    except KeyError as error:
+        raise HTTPException(404, "User not found") from error
+    except ValueError as error:
+        raise HTTPException(403, str(error)) from error
 
 def _admin_asset(turbine_id: int) -> dict:
     asset = next((item for item in turbines() if item["id"] == turbine_id), None)

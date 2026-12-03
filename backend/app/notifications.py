@@ -14,16 +14,22 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Iterable
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import Request
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from pywebpush import WebPushException, webpush
 
+from .secure_http import open_https
+
 
 HARARE = ZoneInfo("Africa/Harare")
 ALERT_BRAND = "Wind Resource Assessment System"
-DEFAULT_STORE = Path(__file__).resolve().parents[1] / "data" / "alert_settings.json"
+DEFAULT_STORE = Path(
+    "/tmp/zetdc-wtms/alert_settings.json"
+    if os.getenv("VERCEL")
+    else Path(__file__).resolve().parents[1] / "data" / "alert_settings.json"
+)
 GMAIL_PATTERN = re.compile(r"^[^@\s]+@gmail\.com$", re.IGNORECASE)
 ZIMBABWE_MOBILE_PATTERN = re.compile(r"^\+2637\d{8}$")
 VALID_CHANNELS = {"email", "push", "sms"}
@@ -633,7 +639,7 @@ class AlertService:
             },
             method="POST",
         )
-        with urlopen(request, timeout=15, context=secure_tls_context()) as response:
+        with open_https(request, timeout=15, allowed_host=urlparse(textbee_api_root()).hostname) as response:
             if response.status >= 300:
                 raise RuntimeError(f"TextBee returned HTTP {response.status}")
 

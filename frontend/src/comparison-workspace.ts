@@ -46,7 +46,7 @@ const enhance = async () => {
   host.dataset.loading = 'true';
   try {
     const auth = JSON.parse(localStorage.getItem('zetdc-auth') || '{}');
-    const headers = {Authorization: `Bearer ${auth.t}`};
+    const headers = {};
     const [assets, sourceRows, liveRows] = await Promise.all([
       getApiData<Point[]>('/turbines', auth.t),
       getApiData<Reading[]>('/analytics/daily?days=90', auth.t),

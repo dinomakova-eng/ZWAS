@@ -909,7 +909,7 @@ export function EnvironmentModule({ token, active, dayPeriod }: EnvironmentModul
         map.on('click', event => inspectPoint(event.latlng));
 
         setStatus(liveStations.length ? 'Annual, live and mast layers loaded · adding grid progressively' : 'Annual and mast layers loaded · adding grid progressively');
-        gridLoadPromise = json<{features?: any[]}>('/gis/zesa-grid-infrastructure.geojson').then(grid => {
+        gridLoadPromise = json<{features?: any[]}>('/api/gis/grid-infrastructure').then(grid => {
           if (disposed) return;
           const gridFeatures: any[] = grid.features || [];
           stations = gridFeatures.filter(feature => feature.properties?.asset_type === 'station');

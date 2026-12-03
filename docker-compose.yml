@@ -1,17 +1,20 @@
 services:
   database:
     image: timescale/timescaledb:latest-pg16
+    profiles: ["database"]
     environment:
       POSTGRES_DB: zetdc_wind
       POSTGRES_USER: zetdc
-      POSTGRES_PASSWORD: zetdc_dev
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
     ports: ["127.0.0.1:5432:5432"]
     volumes: ["postgres_data:/var/lib/postgresql/data"]
   backend:
     build: ./backend
     environment:
-      DATABASE_URL: postgresql://zetdc:zetdc_dev@database:5432/zetdc_wind
-      JWT_SECRET: change-this-before-production
+      AUTH_DB_PATH: /app/state/users.sqlite3
+      OPEN_METEO_CACHE_PATH: /app/state/open_meteo_live_wind.json
+      ALERT_STORE_PATH: /app/state/alert_settings.json
+      SYSTEM_PREFERENCES_PATH: /app/state/system_preferences.json
       GMAIL_SMTP_USER: ${GMAIL_SMTP_USER:-}
       GMAIL_SMTP_APP_PASSWORD: ${GMAIL_SMTP_APP_PASSWORD:-}
       ALERT_LIVE_SEND_ENABLED: ${ALERT_LIVE_SEND_ENABLED:-false}
@@ -23,10 +26,11 @@ services:
       TEXTBEE_DEVICE_ID: ${TEXTBEE_DEVICE_ID:-}
       TEXTBEE_SIM_SUBSCRIPTION_ID: ${TEXTBEE_SIM_SUBSCRIPTION_ID:-}
     ports: ["127.0.0.1:8000:8000"]
-    depends_on: [database]
+    volumes: ["auth_data:/app/state"]
   frontend:
     build: ./frontend
     ports: ["127.0.0.1:5173:5173"]
     depends_on: [backend]
 volumes:
   postgres_data:
+  auth_data:

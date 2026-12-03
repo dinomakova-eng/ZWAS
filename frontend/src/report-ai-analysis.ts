@@ -35,7 +35,7 @@ const showAnalysis=async(card:HTMLElement)=>{
   document.body.append(overlay);
   try{
     const auth=JSON.parse(localStorage.getItem('zetdc-auth')||'{}');
-    const headers={Authorization:`Bearer ${auth.t}`};
+    const headers={};
     const [readings,assets]=await Promise.all([
       fetch(`${api}/readings?days=30`,{headers}).then(response=>response.json()),
       fetch(`${api}/turbines`,{headers}).then(response=>response.json()),

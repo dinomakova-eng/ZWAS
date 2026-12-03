@@ -196,11 +196,11 @@ def test_textbee_send_uses_server_side_api_key_and_e164_number(monkeypatch):
         def __exit__(self, *_args):
             return None
 
-    def fake_urlopen(request, **kwargs):
+    def fake_open_https(request, **kwargs):
         requests.append((request, kwargs))
         return Response()
 
-    monkeypatch.setattr(notifications, "urlopen", fake_urlopen)
+    monkeypatch.setattr(notifications, "open_https", fake_open_https)
     AlertService._send_sms("+263772000182", "Wind asset offline")
 
     request, kwargs = requests[0]
@@ -212,5 +212,5 @@ def test_textbee_send_uses_server_side_api_key_and_e164_number(monkeypatch):
         "message": "Wind asset offline",
         "deviceId": "device-123",
     }
-    assert kwargs["context"].check_hostname is True
+    assert kwargs["allowed_host"] == "api.textbee.dev"
     assert textbee_api_root() == "https://api.textbee.dev/api/v1"

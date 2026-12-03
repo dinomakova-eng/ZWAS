@@ -1,6 +1,6 @@
 # Wind Resource Assessment System
 
-Operational prototype for monitoring and analysing eight Zimbabwe wind-assessment points. The system combines imported Wind Masts observations with live Open-Meteo conditions, ZETDC GIS boundaries, grid infrastructure, reporting, and per-site forecasts.
+Wind component of the ZETDC Spatial Data Infrastructure (SDI) system, currently maintained in this standalone workspace. It monitors and analyses eight Zimbabwe wind-assessment points, combining imported Wind Masts observations with live Open-Meteo conditions, ZETDC GIS boundaries, grid infrastructure, reporting, and per-site forecasts.
 
 The active system presents measured wind and environmental source metrics only. Formula-derived generation fields are not calculated or exposed. The former formula implementation is retained, dormant, in `backend/app/wind_energy.py` for possible later reactivation: `P = 0.5 × air density × swept area × wind speed³ × power coefficient × system efficiency`.
 
@@ -25,7 +25,7 @@ The active points are Chivui, Dave, Dickson, Dotito, Mangwe, Mt Darwin, Plumtree
 Additional sources are kept distinct in the API and interface:
 
 - `backend/data/open_meteo_live_wind.json`: cached hourly Open-Meteo weather for the eight wind-point locations plus a current-month-to-date comparison for Zimbabwe's 10 provinces. Each successful Harare-day refresh requests a rolling 92-day source window and the 16-day provider forecast, merges completed hours into a retained live History archive, excludes future hours from historical screens, and keeps the last successful cache if the provider is unavailable.
-- `frontend/public/gis/zesa-grid-infrastructure.geojson`: 870 mapped grid features (401 stations, 252 transformers, 133 overhead features, and 84 cable features).
+- Authenticated API route `/api/gis/grid-infrastructure`: 870 mapped grid features (401 stations, 252 transformers, 133 overhead features, and 84 cable features). The source file lives under `backend/data/gis` and is not publicly served as a static asset.
 - IRENA Global Atlas/Vortex: on-demand long-term annual wind resource at 100 m.
 - Global Solar Atlas 2.0: the latest Zimbabwe country AAIGRID package currently published by the atlas, downloaded on 28 October 2026. The app ships a local 0.025-degree GHI/DNI/PVOUT grid and a GHI map overlay derived from the official long-term average daily totals. The upstream country package is dated 22 October 2019 and licensed CC BY 4.0.
 - OpenStreetMap Nominatim: on-demand reverse-geocoded map location names.
@@ -47,14 +47,11 @@ Open:
 - Interactive API documentation: `http://localhost:8000/docs`
 - Health check: `http://localhost:8000/health`
 
-Development-only accounts:
+There are no built-in credentials. To create the first administrator in a new local installation, run `cd backend && .venv/bin/python bootstrap_admin.py Farai Farai`. The command prompts for the password without placing it in source code or shell history. Bootstrap runs once and never resets an existing account. Outside local testing mode, the first administrator sign-in requires TOTP authenticator enrollment. Thereafter administrators create `admin` or `user` accounts from Administration → Users. User accounts can be enabled or disabled there; disabling immediately revokes their session. Every account can change its own password from the sidebar.
 
-| Access | EC number or alias | Password |
-| --- | --- | --- |
-| Administrator | `ze9160517` or `admin@zetdc` | `ZETDC2026!` |
-| Read only | `EC-01477` or `viewer@zetdc` | `ZETDC2026!` |
+For the current **loopback-only local testing launcher**, administrator TOTP is temporarily bypassed by `WIND_ADMIN_MFA_TEST_MODE=true` (the launcher's default). Set `WIND_ADMIN_MFA_TEST_MODE=false` when starting the launcher to exercise the full MFA flow. The bypass is rejected for non-loopback requests and Vercel, and bypassed sessions stop working when testing mode is disabled. Do not expose a test-mode deployment to users.
 
-These credentials and the default JWT secret are not suitable for production. See `backend/SSO_INTEGRATION.md` for the identity-provider replacement point.
+This account directory is currently **Wind-only**. It does not yet authenticate against the existing SDI `sdis_session` or administer SDI-wide users and permissions. A disabled-by-default server-side integration provision can mirror verified SDI profiles when a real SDI session validator is supplied; see [backend/SSO_INTEGRATION.md](backend/SSO_INTEGRATION.md). The SDI assessment's SQL-query, photo-caption, and shared-ingress findings require changes to the SDI application and deployment; this repository does not contain those components.
 
 ### Run the services separately
 
@@ -135,7 +132,10 @@ The builder averages the official GHI, DNI, and PVOUT rasters to a common 0.025-
 
 ## Configuration and operating notes
 
-- `JWT_SECRET` sets the API signing secret. Always provide a strong value outside local development.
+- `AUTH_DB_PATH` selects the local SQLite account database. It defaults to the ignored, owner-readable `backend/data/users.sqlite3`; back up this file and its adjacent `users.key` together. Docker Compose keeps the account database on a named volume.
+- For serverless production, set `DATABASE_URL` to a durable PostgreSQL database using a dedicated, non-superuser application role and a CA-verified TLS connection (`sslmode=verify-full`). The role needs `CREATE` on its application schema for the account and live-snapshot tables; it does not need superuser privileges or access to customer tables. Set `AUTH_ENCRYPTION_KEY` to a stable Fernet key stored in the hosting platform's secret manager. Generate it with `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'` and copy it to the secret manager. Changing or losing this key prevents existing administrators' TOTP verification. Run `bootstrap_admin.py` once against that database before opening access.
+- Serve the web interface and API on the same HTTPS origin. The API redirects non-loopback HTTP to HTTPS and sets HSTS and `Secure`, `HttpOnly`, `SameSite=Strict` session cookies on HTTPS. Local development is limited to loopback HTTP. Terminate TLS at a trusted reverse proxy or HTTPS host and preserve the original host and scheme headers. For a self-managed trusted reverse proxy, set `TRUST_PROXY_HEADERS=true` only when the API is unreachable except through that proxy and the proxy overwrites forwarded headers; Vercel's platform proxy is detected automatically.
+- Administrator MFA is mandatory except for the explicit `WIND_ADMIN_MFA_TEST_MODE=true` loopback-only local test mode. Leave that variable unset in production. A local test-mode admin session cannot be reused once the bypass is turned off.
 - `GMAIL_SMTP_USER` and `GMAIL_SMTP_APP_PASSWORD` enable email delivery through Gmail SMTP. Use a Google app password rather than the account password.
 - `ALERT_LIVE_SEND_ENABLED=true` is the explicit safety switch for real test delivery; it defaults to disabled.
 - `VAPID_PRIVATE_KEY`, `VAPID_PUBLIC_KEY`, and `VAPID_SUBJECT` authenticate free browser Web Push delivery. Generate them with the setup helper rather than copying secrets into shell history.
@@ -144,10 +144,10 @@ The builder averages the official GHI, DNI, and PVOUT rasters to a common 0.025-
 - `NOMINATIM_URL`, `NOMINATIM_USER_AGENT`, and `NOMINATIM_EMAIL` configure OpenStreetMap reverse geocoding.
 - The dormant wind formula and its last settings are preserved in `backend/app/wind_energy.py` and `backend/data/wind_energy_settings.json`; neither is connected to active API responses or interface views.
 - Open-Meteo, IRENA, and Nominatim features require outbound internet access; imported mast data and the cached wind, grid, and solar layers remain local.
-- Opening an authenticated system session requests a global Open-Meteo refresh. The Live wind speed summary drill-down also provides a confirmed **Refresh live data** action; either path replaces the shared cache and reloads the active workspace so maps, summaries, analytics, reports, predictions, and History use the same snapshot.
-- Saved reports and users created from the administrator interface are held in backend process memory and reset on restart.
+- Opening an administrator session requests a global Open-Meteo refresh. The Live wind speed summary drill-down also provides administrators with a confirmed **Refresh live data** action. Regular users read the authenticated snapshot. Serverless deployments keep the shared snapshot and a refresh lease in PostgreSQL, so cold instances do not independently fetch the provider on every request. Provider requests use certificate-verified HTTPS, reject redirects, and cap response size; maps, summaries, analytics, reports, predictions, and History use the same snapshot.
+- User accounts, password history, MFA secrets, login throttling, sessions, and identity audit events persist in the account database. Saved reports remain in backend process memory and reset on restart.
 - Email/SMS recipients, browser push subscriptions, asset transition states, and the latest 500 delivery audit entries are retained in the alert store across backend restarts.
-- `docker-compose.yml` is development scaffolding for the services and TimescaleDB. The current prototype still reads its operational dataset from local files and does not persist application data to PostgreSQL.
+- `docker-compose.yml` runs the services with a persistent SQLite account volume. The optional TimescaleDB scaffold is behind the `database` profile and requires `POSTGRES_PASSWORD` in `.env`; the application does not use its superuser account. In serverless production, the dedicated PostgreSQL application role described above stores accounts and the shared live snapshot.
 
 ## Outage email, TextBee SMS, and Web Push alerts
 

@@ -19,7 +19,12 @@ import sys
 import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+
+
+class NoProviderRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, response, code, message, headers, new_url):
+        return None
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 ENV_PATH = PROJECT_ROOT / ".env"
@@ -278,8 +283,10 @@ def verify(path: Path = ENV_PATH) -> int:
             method="GET",
         )
         try:
-            with urlopen(request, timeout=15, context=tls_context()) as response:
-                payload = response.read()
+            with build_opener(HTTPSHandler(context=tls_context()), NoProviderRedirect()).open(request, timeout=15) as response:
+                payload = response.read(1_000_001)
+                if len(payload) > 1_000_000:
+                    raise RuntimeError("device response was too large")
                 if response.status >= 300:
                     raise RuntimeError(f"HTTP {response.status}")
             if not payload:

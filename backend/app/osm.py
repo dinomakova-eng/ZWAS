@@ -5,8 +5,10 @@ import json
 import os
 import threading
 import time
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request
+
+from .secure_http import read_https_json
 
 
 NOMINATIM_URL = os.getenv("NOMINATIM_URL", "https://nominatim.openstreetmap.org/reverse")
@@ -78,8 +80,7 @@ def reverse_osm_location(latitude: float, longitude: float) -> dict:
         if wait_seconds > 0:
             time.sleep(wait_seconds)
         try:
-            with urlopen(request, timeout=12) as response:
-                payload = json.load(response)
+            payload = read_https_json(request, 12, urlsplit(NOMINATIM_URL).hostname or "")
         finally:
             _last_request_at = time.monotonic()
 

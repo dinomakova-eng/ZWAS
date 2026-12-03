@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import gzip
 import json
 import math
 import re
+import shutil
 import struct
 from pathlib import Path
 
@@ -14,7 +16,7 @@ SOURCES = {
     "cable": Path("/Users/itops/Desktop/ZETDC GIS/cable/cable.sql"),
     "overhead": Path("/Users/itops/Desktop/ZETDC GIS/overhead/overhead.sql"),
 }
-OUT = ROOT / "frontend/public/gis/zesa-grid-infrastructure.geojson"
+OUT = ROOT / "backend/data/gis/zesa-grid-infrastructure.geojson"
 MAX_LINE_FEATURES = 300
 MAX_TRANSFORMERS = 4500
 DISTRIBUTION_VOLTAGES = {11.0, 33.0}
@@ -324,6 +326,9 @@ def main():
     collection = {"type": "FeatureCollection", "features": features}
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(collection, separators=(",", ":")))
+    with OUT.open("rb") as source, OUT.with_suffix(OUT.suffix + ".gz").open("wb") as compressed:
+        with gzip.GzipFile(fileobj=compressed, mode="wb", filename="", mtime=0, compresslevel=9) as target:
+            shutil.copyfileobj(source, target)
     counts = {}
     for item in features:
         kind = item["properties"]["asset_type"]

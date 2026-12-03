@@ -75,6 +75,75 @@ def test_daily_refresh_merges_completed_hours_into_live_history():
     assert history[0]["hourly"]["wind_speed_10m"] == [3.0, 4.0]
 
 
+def test_vercel_refreshes_a_stale_bundled_cache(monkeypatch):
+    stale = {
+        "cache_version": open_meteo.LIVE_CACHE_VERSION,
+        "collected_for": "2026-10-22",
+        "locations": [{}] * 8,
+        "history_locations": [{}] * 8,
+        "forecast_days": open_meteo.LIVE_FORECAST_DAYS,
+    }
+    refreshed = {"collected_for": "2026-10-23", "locations": [{}] * 8}
+    calls = []
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setattr(open_meteo, "_today_key", lambda: "2026-10-23")
+    monkeypatch.setattr(open_meteo, "_read_cache", lambda: stale)
+    monkeypatch.setattr(open_meteo, "claim_refresh", lambda: True)
+    monkeypatch.setattr(
+        open_meteo,
+        "current_month_period",
+        lambda: {"report_month": "2026-10", "start_date": "2026-10-01", "end_date": "2026-10-23"},
+    )
+    monkeypatch.setattr(
+        open_meteo,
+        "collect_open_meteo",
+        lambda assets, period: calls.append((assets, period)) or refreshed,
+    )
+
+    result = open_meteo.cached_open_meteo([{"id": index} for index in range(8)])
+
+    assert result is refreshed
+    assert calls[0][1]["end_date"] == "2026-10-23"
+
+
+def test_vercel_reuses_a_current_runtime_cache(monkeypatch):
+    period = {"report_month": "2026-10", "start_date": "2026-10-01", "end_date": "2026-10-23"}
+    current = {
+        "cache_version": open_meteo.LIVE_CACHE_VERSION,
+        "collected_for": "2026-10-23",
+        "locations": [{}] * 8,
+        "history_locations": [{}] * 8,
+        "forecast_days": open_meteo.LIVE_FORECAST_DAYS,
+        "province_period": {
+            **period,
+            "collected_for": "2026-10-23",
+            "locations": [{}] * len(open_meteo.PROVINCE_LOCATIONS),
+        },
+    }
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setattr(open_meteo, "_today_key", lambda: "2026-10-23")
+    monkeypatch.setattr(open_meteo, "_read_cache", lambda: current)
+    monkeypatch.setattr(open_meteo, "current_month_period", lambda: period)
+    monkeypatch.setattr(
+        open_meteo,
+        "collect_open_meteo",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("unexpected refresh")),
+    )
+
+    result = open_meteo.cached_open_meteo([{"id": index} for index in range(8)])
+
+    assert result is current
+
+
+def test_vercel_does_not_duplicate_an_in_progress_refresh(monkeypatch):
+    stale = {"collected_for": "2026-10-22", "locations": []}
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.setattr(open_meteo, "_read_cache", lambda: stale)
+    monkeypatch.setattr(open_meteo, "claim_refresh", lambda: False)
+    monkeypatch.setattr(open_meteo, "collect_open_meteo", lambda *_args: (_ for _ in ()).throw(AssertionError("duplicate fetch")))
+    assert open_meteo.cached_open_meteo([{"id": 1}]) is stale
+
+
 def test_global_refresh_endpoint_forces_one_shared_cache_update(monkeypatch):
     calls = []
     payload = {
@@ -109,6 +178,8 @@ def test_global_refresh_endpoint_forces_one_shared_cache_update(monkeypatch):
 
 
 def test_live_wind_endpoint_is_compact_unless_history_is_requested(monkeypatch):
+    monkeypatch.setattr(main, "_active_day_period", lambda: "full_day")
+    monkeypatch.setattr(main, "_harare_today_key", lambda: "2026-10-23")
     payload = {
         "provider": "Open-Meteo",
         "collected_for": "2026-10-23",

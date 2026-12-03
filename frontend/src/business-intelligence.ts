@@ -120,7 +120,7 @@ const enhance = async () => {
   host.dataset.loading = 'true';
 
   try {
-    const headers = {Authorization: `Bearer ${auth.t}`};
+    const headers = {};
     const [assets, sourceRows, liveAssets, liveSourceRows, regions] = await Promise.all([
       getApiData<Asset[]>('/turbines', auth.t),
       getApiData<Reading[]>('/analytics/daily?days=90', auth.t),

@@ -162,7 +162,7 @@ const initOsmFleetMap = async (initialTurbines?: any[]) => {
         if (gridData) return gridData;
         gridLoading = true;
         updateGridControl();
-        gridData = await getJsonResource<any>('/gis/zesa-grid-infrastructure.geojson');
+        gridData = await getApiData<any>('/gis/grid-infrastructure', t);
         gridLoading = false;
         updateGridControl();
         return gridData;
@@ -347,14 +347,41 @@ document.addEventListener('click', event => { const pin = (event.target as HTMLE
 } });
 document.addEventListener('click', event => { if ((event.target as HTMLElement).closest('.logo'))
     navigateApp('/'); });
-function Login({ onLogin }: {
-    onLogin: (u: User, t: string) => void;
-}) { useEffect(() => { initLoginOsmMap().catch(() => undefined); }, []); const [ec, setEc] = useState('ze9160517'), [password, setPassword] = useState('ZETDC2026!'), [error, setError] = useState(''); const submit = async (e: React.FormEvent) => { e.preventDefault(); setError(''); try { const r = await fetch(API + '/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ec_number: ec.trim(), password }) }); if (!r.ok) {
-    setError('The EC number or password is incorrect.');
-    return;
-} const d = await r.json(); onLogin(d.user, d.token); } catch {
-    setError('The sign-in service is unavailable. Check that the system is running and try again.');
-} }; const turbine = (className: string) => <div className={'login-turbine ' + className}><span /><i /><b /></div>; return <main className="login"><section className="login-brand"><div className="login-grid"/><div className="login-scene"><div className="zim-outline"><img className="zimbabwe-outline-image" src="/zimbabwe-outline.png" alt="Outline of Zimbabwe"/><span>Zimbabwe</span>{turbine('turbine-one')}{turbine('turbine-two')}{turbine('turbine-three')}</div><div className="signal signal-one"/><div className="signal signal-two"/></div><div className="login-copy"><p className="eyebrow">RENEWABLE ENERGY OPERATIONS</p><h1>Wind Resource<br />Assessment System</h1><p>Measured visibility across Zimbabwe's wind assessment network.</p><div className="login-stat"><Bolt /><span>8 measured wind points</span><span className="dot"/><span>Measurement data loaded</span></div></div></section><form className="login-form" onSubmit={submit}><p className="eyebrow">SECURE OPERATIONS ACCESS</p><h2>Sign in to control</h2><label>EC Number<input value={ec} onChange={e => setEc(e.target.value)} autoComplete="username"/></label><label>Password<input type="password" value={password} onChange={e => setPassword(e.target.value)} autoComplete="current-password"/></label>{error && <p className="error">{error}</p>}<button>Sign in <span>→</span></button><p className="login-help">Authorised staff only<br />Use your assigned EC credentials</p></form></main>; }
+function Login({ onLogin }: {onLogin: (u: User, t: string) => void}) {
+    useEffect(() => { initLoginOsmMap().catch(() => undefined); }, []);
+    const [ec, setEc] = useState('');
+    const [password, setPassword] = useState('');
+    const [otp, setOtp] = useState('');
+    const [setupSecret, setSetupSecret] = useState('');
+    const [error, setError] = useState('');
+    const submit = async (event: React.FormEvent) => {
+        event.preventDefault();
+        setError('');
+        try {
+            const path = setupSecret ? '/auth/mfa/confirm' : '/auth/login';
+            const body = setupSecret ? {code: otp} : {ec_number: ec.trim(), password, otp};
+            const response = await fetch(API + path, {
+                method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+            });
+            if (!response.ok) {
+                setError('Sign-in details or verification code are incorrect. Please try again.');
+                return;
+            }
+            const data = await response.json();
+            if (data.mfa_setup_required) {
+                setSetupSecret(data.secret);
+                setOtp('');
+                setPassword('');
+                return;
+            }
+            onLogin(data.user, data.user.ec_number);
+        } catch {
+            setError('The sign-in service is unavailable. Check that the system is running and try again.');
+        }
+    };
+    const turbine = (className: string) => <div className={'login-turbine ' + className}><span /><i /><b /></div>;
+    return <main className="login"><section className="login-brand"><div className="login-grid"/><div className="login-scene"><div className="zim-outline"><img className="zimbabwe-outline-image" src="/zimbabwe-outline.png" alt="Outline of Zimbabwe"/><span>Zimbabwe</span>{turbine('turbine-one')}{turbine('turbine-two')}{turbine('turbine-three')}</div><div className="signal signal-one"/><div className="signal signal-two"/></div><div className="login-copy"><p className="eyebrow">RENEWABLE ENERGY OPERATIONS</p><h1>Wind Resource<br />Assessment System</h1><p>Measured visibility across Zimbabwe's wind assessment network.</p><div className="login-stat"><Bolt /><span>8 measured wind points</span><span className="dot"/><span>Measurement data loaded</span></div></div></section><form className="login-form" onSubmit={submit}><p className="eyebrow">SECURE OPERATIONS ACCESS</p><h2>{setupSecret ? 'Set up administrator verification' : 'Sign in to control'}</h2>{setupSecret ? <p className="login-help">Add this key to your authenticator app, then enter its current six-digit code. Keep the key private.<br/><code>{setupSecret}</code></p> : <><label>Username or EC Number<input value={ec} onChange={e => setEc(e.target.value)} autoComplete="username" required/></label><label>Password<input type="password" value={password} onChange={e => setPassword(e.target.value)} autoComplete="current-password" required/></label></>}{(setupSecret || ec) && <label>{setupSecret ? 'Authenticator code' : 'Administrator authenticator code (if enrolled)'}<input value={otp} onChange={e => setOtp(e.target.value)} inputMode="numeric" autoComplete="one-time-code" maxLength={6}/></label>}{error && <p className="error">{error}</p>}<button>{setupSecret ? 'Enable verification' : 'Sign in'} <span>→</span></button><p className="login-help">Authorised staff only<br/>Use your assigned credentials</p></form></main>;
+}
 
 function AnimatedTurbineMark() {
     return <div className="turbine-brand-mark" aria-hidden="true">
@@ -413,7 +440,7 @@ const prefetchWorkspaceRoute = (path: string, token: string, includeLargeResourc
     });
     if (mode !== 'secondary') workspaceResourcesByPath[path]?.forEach(resource => { void getJsonResource(resource).catch(() => undefined); });
     if (includeLargeResources && path === '/environment') {
-        void getJsonResource('/gis/zesa-grid-infrastructure.geojson').catch(() => undefined);
+        void getApiData('/gis/grid-infrastructure', token).catch(() => undefined);
     }
 };
 
@@ -430,7 +457,9 @@ function Layout({ user, token, onLogout }: {
     useWindMeasure();
     const dayPeriod = useDayPeriod();
     const [liveRevision, setLiveRevision] = useState(0);
-    const [liveRefreshState, setLiveRefreshState] = useState<'refreshing' | 'current' | 'error'>('refreshing');
+    const [passwordOpen, setPasswordOpen] = useState(false);
+    const [passwordError, setPasswordError] = useState('');
+    const [liveRefreshState, setLiveRefreshState] = useState<'refreshing' | 'current' | 'error'>(user.role === 'admin' ? 'refreshing' : 'error');
     const [visitedWorkspaces, setVisitedWorkspaces] = useState<Set<string>>(() => new Set(
         persistentWorkspacePaths.has(location.pathname) ? [location.pathname] : [],
     ));
@@ -453,13 +482,16 @@ function Layout({ user, token, onLogout }: {
         window.addEventListener('zetdc:live-data-refresh-started', started);
         window.addEventListener('zetdc:live-data-refreshed', refreshed);
         window.addEventListener('zetdc:live-data-refresh-error', failed);
-        refreshLiveData(token, 'system_open').catch(() => undefined);
+        if (user.role === 'admin') refreshLiveData(token, 'system_open').catch(() => undefined);
+        else getApiData<{metadata: {stale?: boolean}}>('/live-wind', token, 0)
+            .then(data => setLiveRefreshState(data.metadata.stale ? 'error' : 'current'))
+            .catch(() => setLiveRefreshState('error'));
         return () => {
             window.removeEventListener('zetdc:live-data-refresh-started', started);
             window.removeEventListener('zetdc:live-data-refreshed', refreshed);
             window.removeEventListener('zetdc:live-data-refresh-error', failed);
         };
-    }, [token]);
+    }, [token, user.role]);
     useEffect(() => {
         if (persistentWorkspacePaths.has(location.pathname)) {
             setVisitedWorkspaces(current => {
@@ -505,7 +537,7 @@ function Layout({ user, token, onLogout }: {
         : liveRefreshState === 'error' ? 'CACHED LIVE DATA' : 'LIVE DATA CURRENT';
     return <div className="shell"><aside><div className="logo"><AnimatedTurbineMark/><b>Wind Resource</b><small>ASSESSMENT SYSTEM</small></div><nav>
     <NavLink to="/" {...warmNavigation('/')}><LayoutDashboard /> Overview</NavLink><NavLink to="/environment" {...warmNavigation('/environment')}><MapPin /> Wind Map</NavLink><NavLink to="/reports" {...warmNavigation('/reports')}><BarChart3 /> Reports</NavLink><NavLink to="/predictions" {...warmNavigation('/predictions')}><Sparkles /> Predictions</NavLink><NavLink to="/history" {...warmNavigation('/history')}><HistoryIcon /> History</NavLink>{user.role === 'admin' && <NavLink to="/admin" {...warmNavigation('/admin')}><Settings /> Administration</NavLink>}
-  </nav><div className="sidebar-foot"><div className="user-avatar">{user.name.split(' ').map(x => x[0]).join('')}</div><div><strong>{user.name}</strong><small>{user.role} · {user.ec_number}</small></div><button aria-label="Sign out" title="Sign out" onClick={onLogout}><LogOut size={18}/></button></div></aside><section className={`workspace${compactPageHeader ? ' compact-page-header' : ''}`}><header><div><p className="eyebrow">NATIONAL RENEWABLES OPERATIONS</p><h2>Wind Resource Assessment System</h2></div><div className={`live ${liveRefreshState}`}><i /> {liveStatus} <span>8 WIND POINTS</span><span>{getDayPeriodName().toUpperCase()}</span></div></header>
+  </nav><div className="sidebar-foot"><div className="user-avatar">{user.name.split(' ').map(x => x[0]).join('')}</div><div><strong>{user.name}</strong><small>{user.role} · {user.ec_number}</small><button type="button" className="account-password-link" onClick={() => { setPasswordError(''); setPasswordOpen(true); }}>Change password</button></div><button aria-label="Sign out" title="Sign out" onClick={onLogout}><LogOut size={18}/></button></div></aside><section className={`workspace${compactPageHeader ? ' compact-page-header' : ''}`}><header><div><p className="eyebrow">NATIONAL RENEWABLES OPERATIONS</p><h2>Wind Resource Assessment System</h2></div><div className={`live ${liveRefreshState}`}><i /> {liveStatus} <span>8 WIND POINTS</span><span>{getDayPeriodName().toUpperCase()}</span></div></header>
     {shouldMountWorkspace('/') && <div style={workspaceVisibility('/')}><Dashboard token={token} liveRevision={liveRevision} active={location.pathname === '/'}/></div>}
     {shouldMountWorkspace('/environment') && <div style={workspaceVisibility('/environment')}><EnvironmentModule token={token} active={location.pathname === '/environment'} dayPeriod={dayPeriod}/></div>}
     {shouldMountWorkspace('/reports') && <div style={workspaceVisibility('/reports')}><ReportsWorkspace /></div>}
@@ -515,8 +547,17 @@ function Layout({ user, token, onLogout }: {
     {shouldMountWorkspace('/history') && <div style={workspaceVisibility('/history')}><HistoryWorkspace token={token} liveRevision={liveRevision} active={location.pathname === '/history'}/></div>}
     {user.role === 'admin' && shouldMountWorkspace('/admin') && <div style={workspaceVisibility('/admin')}><Admin token={token}/></div>}
     <Routes>
-    <Route path="/" element={null}/><Route path="/environment" element={null}/><Route path="/summary/:focus" element={<SummaryDetail token={token} liveRevision={liveRevision}/>}/><Route path="/turbines/:id" element={<TurbineDetail token={token}/>}/><Route path="/reports" element={null}/><Route path="/reports/analytics" element={null}/><Route path="/reports/compare" element={null}/><Route path="/predictions" element={null}/><Route path="/history" element={null}/><Route path="/admin" element={user.role === 'admin' ? null : <Navigate to="/"/>}/>
-  </Routes></section></div>;
+    <Route path="/" element={null}/><Route path="/environment" element={null}/><Route path="/summary/:focus" element={<SummaryDetail token={token} liveRevision={liveRevision} canRefresh={user.role === 'admin'}/>}/><Route path="/turbines/:id" element={<TurbineDetail token={token}/>}/><Route path="/reports" element={null}/><Route path="/reports/analytics" element={null}/><Route path="/reports/compare" element={null}/><Route path="/predictions" element={null}/><Route path="/history" element={null}/><Route path="/admin" element={user.role === 'admin' ? null : <Navigate to="/"/>}/>
+  </Routes></section>{passwordOpen && <div className="account-modal-backdrop" role="presentation"><form className="account-password-modal" onSubmit={async event => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const values = new FormData(form);
+      const next = String(values.get('new_password') || '');
+      if (next !== values.get('confirm_password')) { setPasswordError('New passwords do not match.'); return; }
+      const response = await fetch(API + '/auth/change-password', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({current_password: values.get('current_password'), new_password: next})}).catch(() => null);
+      if (!response?.ok) { const body = await response?.json().catch(() => ({})); setPasswordError(body?.detail || 'Password change failed.'); return; }
+      form.reset(); setPasswordOpen(false); setPasswordError('');
+  }}><h2>Change password</h2><p>Use 12 or more characters with uppercase, lowercase, a number, and a symbol.</p><label>Current password<input name="current_password" type="password" autoComplete="current-password" required/></label><label>New password<input name="new_password" type="password" autoComplete="new-password" minLength={12} required/></label><label>Confirm new password<input name="confirm_password" type="password" autoComplete="new-password" minLength={12} required/></label>{passwordError && <p role="alert" className="error">{passwordError}</p>}<div><button type="button" onClick={() => setPasswordOpen(false)}>Cancel</button><button type="submit">Save password</button></div></form></div>}</div>;
 }
 function Dashboard({ token, liveRevision, active }: {
     token: string;
@@ -725,7 +766,7 @@ const formatReportMonth = (month?: string) => {
 const formatSummaryWind = (value: any) => value == null ? '—' : formatWind(Number(value));
 const formatSummaryDirection = (value: any) => value == null ? '—' : `${Number(value).toFixed(0)}°`;
 
-function SummaryDetail({ token, liveRevision }: { token: string; liveRevision: number }) {
+function SummaryDetail({ token, liveRevision, canRefresh }: { token: string; liveRevision: number; canRefresh: boolean }) {
     const dayPeriod = useDayPeriod();
     const { focus = 'fleet' } = useParams();
     const [assets, setAssets] = useState<any[]>([]);
@@ -786,7 +827,7 @@ function SummaryDetail({ token, liveRevision }: { token: string; liveRevision: n
     };
 
     return <main className="content summary-detail-page">
-        <div className={`page-title ${isLive ? 'live-summary-title' : ''}`}><p className="eyebrow">SUMMARY DRILL-DOWN</p><h1>{title}</h1><p>{note}</p>{isLive && <div className="live-summary-refresh"><button type="button" onClick={refreshAllLiveData} disabled={refreshingLive}><RefreshCw className={refreshingLive ? 'spinning' : ''} size={16}/>{refreshingLive ? 'Refreshing all live data…' : 'Refresh live data'}</button><small>Updates every live-data module</small></div>}</div>
+        <div className={`page-title ${isLive ? 'live-summary-title' : ''}`}><p className="eyebrow">SUMMARY DRILL-DOWN</p><h1>{title}</h1><p>{note}</p>{isLive && canRefresh && <div className="live-summary-refresh"><button type="button" onClick={refreshAllLiveData} disabled={refreshingLive}><RefreshCw className={refreshingLive ? 'spinning' : ''} size={16}/>{refreshingLive ? 'Refreshing all live data…' : 'Refresh live data'}</button><small>Updates every live-data module</small></div>}</div>
         {refreshError && <p className="live-refresh-error" role="alert">{refreshError}</p>}
         <div className="stats"><article><span className="stat-icon s2">{isLive || isMastMonth || focus === 'range' ? <Wind /> : <Activity />}</span><div><small>{summaryLabel}</small><strong>{value}</strong><em>{summaryNote}</em></div></article></div>
         <div className="table-panel">
@@ -1106,9 +1147,72 @@ function PageTitle({ title, note }: {
 }) { return <div className="page-title"><p className="eyebrow">ANALYTICS WORKSPACE</p><h1>{title}</h1><p>{note}</p></div>; }
 ;
 function Loading() { return <main className="content loading">Loading operational data...</main>; }
-function App() { const [auth, setAuth] = useState<{
-    u: User;
-    t: string;
-} | null>(() => { const x = localStorage.getItem('zetdc-auth'); return x ? JSON.parse(x) : null; }); const navigate = useNavigate(); const login = (u: User, t: string) => { clearApiCache(); localStorage.setItem('zetdc-auth', JSON.stringify({ u, t })); setAuth({ u, t }); navigate('/'); }; const logout = () => { clearApiCache(); localStorage.removeItem('zetdc-auth'); setAuth(null); }; return auth ? <Layout user={auth.u} token={auth.t} onLogout={logout}/> : <Login onLogin={login}/>; }
+type StoredAuth = {u: User; t: string};
+
+const readStoredAuth = (): StoredAuth | null => {
+    try {
+        const raw = localStorage.getItem('zetdc-auth');
+        if (!raw) return null;
+        const stored = JSON.parse(raw) as Partial<StoredAuth>;
+        if (!stored.u || typeof stored.t !== 'string' || stored.t !== stored.u.ec_number
+            || typeof stored.u.name !== 'string' || !['admin', 'user'].includes(stored.u.role)) throw new Error('Invalid saved session');
+        return {u: {ec_number: stored.u.ec_number, name: stored.u.name, role: stored.u.role}, t: stored.t};
+    } catch {
+        localStorage.removeItem('zetdc-auth');
+        return null;
+    }
+};
+
+function App() {
+    const [auth, setAuth] = useState<StoredAuth | null>(readStoredAuth);
+    const [verified, setVerified] = useState(false);
+    const [loggingOut, setLoggingOut] = useState(false);
+    const logoutStarted = useRef(false);
+    const navigate = useNavigate();
+    const login = (u: User, t: string) => {
+        clearApiCache();
+        const profile = {ec_number: u.ec_number, name: u.name, role: u.role};
+        localStorage.setItem('zetdc-auth', JSON.stringify({u: profile, t}));
+        setAuth({u: profile, t});
+        navigate('/');
+    };
+    const logout = () => {
+        if (logoutStarted.current) return;
+        logoutStarted.current = true;
+        setLoggingOut(true);
+        const controller = new AbortController();
+        const timeout = window.setTimeout(() => controller.abort(), 5000);
+        void fetch(API + '/auth/logout', {method: 'POST', signal: controller.signal})
+            .catch(() => undefined)
+            .finally(() => {
+                window.clearTimeout(timeout);
+                clearApiCache();
+                localStorage.removeItem('zetdc-auth');
+                setAuth(null);
+                setLoggingOut(false);
+                logoutStarted.current = false;
+            });
+    };
+    useEffect(() => {
+        clearApiCache();
+        fetch(API + '/auth/me', {cache: 'no-store'}).then(async response => {
+            if (!response.ok) throw new Error('No session');
+            const data = await response.json();
+            const profile = {ec_number: data.user.ec_number as string, name: data.user.name as string, role: data.user.role as string};
+            const next = {u: profile, t: profile.ec_number};
+            localStorage.setItem('zetdc-auth', JSON.stringify(next));
+            setAuth(next);
+        }).catch(() => {
+            localStorage.removeItem('zetdc-auth');
+            setAuth(null);
+        }).finally(() => setVerified(true));
+    }, []);
+    useEffect(() => {
+        const expireSession = () => logout();
+        window.addEventListener('zetdc:session-expired', expireSession);
+        return () => window.removeEventListener('zetdc:session-expired', expireSession);
+    }, []);
+    return verified && !loggingOut ? (auth ? <Layout user={auth.u} token={auth.t} onLogout={logout}/> : <Login onLogin={login}/>) : <Loading/>;
+}
 ;
 createRoot(document.getElementById('root')!).render(<BrowserRouter><App /></BrowserRouter>);

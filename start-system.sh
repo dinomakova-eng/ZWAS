@@ -64,6 +64,16 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required."
 command -v npm >/dev/null 2>&1 || fail "npm is required."
 command -v curl >/dev/null 2>&1 || fail "curl is required."
 
+case "$FRONTEND_HOST" in
+  localhost|127.0.0.1|::1) ;;
+  *) fail "The local launcher only serves the web interface on loopback. Use HTTPS hosting for network access." ;;
+esac
+
+case "$BACKEND_HOST" in
+  localhost|127.0.0.1|::1) ;;
+  *) fail "The local launcher only serves the API on loopback. Use HTTPS hosting for network access." ;;
+esac
+
 if [[ ! -x "$BACKEND_DIR/.venv/bin/uvicorn" ]]; then
   printf 'Preparing the backend environment...\n'
   python3 -m venv "$BACKEND_DIR/.venv"
@@ -80,6 +90,7 @@ trap cleanup EXIT INT TERM
 printf 'Starting the backend API...\n'
 (
   cd "$BACKEND_DIR"
+  export WIND_ADMIN_MFA_TEST_MODE="${WIND_ADMIN_MFA_TEST_MODE:-true}"
   exec .venv/bin/uvicorn app.main:app \
     --reload \
     --host "$BACKEND_HOST" \

@@ -4,19 +4,29 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import tempfile
 import urllib.parse
 import urllib.request
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 
 from .data import air_density_kg_m3, wind_speed_stddev
 from .day_period import normalise_day_period, timestamp_matches_day_period
+from .live_cache_store import claim_refresh, read_snapshot, write_snapshot
+from .secure_http import read_https_json
 
 
-CACHE_PATH = Path(__file__).resolve().parents[1] / "data" / "open_meteo_live_wind.json"
+BUNDLED_CACHE_PATH = Path(__file__).resolve().parents[1] / "data" / "open_meteo_live_wind.json"
+CACHE_PATH = Path(
+    os.getenv(
+        "OPEN_METEO_CACHE_PATH",
+        "/tmp/zetdc-wtms/open_meteo_live_wind.json" if os.getenv("VERCEL") else str(BUNDLED_CACHE_PATH),
+    )
+)
 CAT = timezone(timedelta(hours=2))
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 HOURLY = "wind_speed_10m,wind_direction_10m,temperature_2m,relative_humidity_2m,surface_pressure"
@@ -65,12 +75,18 @@ def _read_cache_version(path: str, modified_ns: int) -> dict:
 
 
 def _read_cache() -> dict | None:
-    if not CACHE_PATH.exists():
+    if os.getenv("VERCEL"):
+        return read_snapshot() or _read_cache_version(str(BUNDLED_CACHE_PATH), BUNDLED_CACHE_PATH.stat().st_mtime_ns)
+    path = CACHE_PATH if CACHE_PATH.exists() else BUNDLED_CACHE_PATH
+    if not path.exists():
         return None
-    return _read_cache_version(str(CACHE_PATH), CACHE_PATH.stat().st_mtime_ns)
+    return _read_cache_version(str(path), path.stat().st_mtime_ns)
 
 
 def _write_cache(payload: dict) -> None:
+    if os.getenv("VERCEL"):
+        write_snapshot(payload)
+        return
     CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
     temporary_path: Path | None = None
     try:
@@ -106,8 +122,7 @@ def _fetch_open_meteo(turbines: list[dict]) -> dict:
     }
     url = f"{OPEN_METEO_URL}?{urllib.parse.urlencode(params)}"
     request = urllib.request.Request(url, headers={"User-Agent": "ZETDC-WTMS/1.0"})
-    with urllib.request.urlopen(request, timeout=20) as response:
-        raw = json.loads(response.read().decode("utf-8"))
+    raw = read_https_json(request, 20, "api.open-meteo.com")
     locations = raw if isinstance(raw, list) else [raw]
     return {
         "cache_version": LIVE_CACHE_VERSION,
@@ -215,8 +230,7 @@ def _fetch_province_period(report_month: str, start_date: str, end_date: str) ->
     }
     url = f"{OPEN_METEO_URL}?{urllib.parse.urlencode(params)}"
     request = urllib.request.Request(url, headers={"User-Agent": "ZETDC-WTMS/1.0"})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        raw = json.loads(response.read().decode("utf-8"))
+    raw = read_https_json(request, 30, "api.open-meteo.com")
     return {
         "source": "open_meteo_live_month_to_date",
         "provider": "Open-Meteo",
@@ -241,6 +255,16 @@ def _period_is_current(payload: dict, report_month: str, start_date: str, end_da
     )
 
 
+def _live_cache_is_current(payload: dict, expected_locations: int) -> bool:
+    return (
+        payload.get("cache_version") == LIVE_CACHE_VERSION
+        and payload.get("collected_for") == _today_key()
+        and len(payload.get("locations", [])) == expected_locations
+        and len(payload.get("history_locations", [])) == expected_locations
+        and payload.get("forecast_days") == LIVE_FORECAST_DAYS
+    )
+
+
 def collect_open_meteo(
     turbines: list[dict],
     report_period: dict | None = None,
@@ -253,17 +277,28 @@ def collect_open_meteo(
     """
     cached = _read_cache() or {}
     payload = dict(cached)
-    live_is_current = (
-        cached.get("cache_version") == LIVE_CACHE_VERSION
-        and cached.get("collected_for") == _today_key()
-        and len(cached.get("locations", [])) == len(turbines)
-        and len(cached.get("history_locations", [])) == len(turbines)
-        and cached.get("forecast_days") == LIVE_FORECAST_DAYS
-    )
+    live_is_current = _live_cache_is_current(cached, len(turbines))
+    live_needs_refresh = force or not live_is_current
+    period_parameters: tuple[str, str, str] | None = None
+    if report_period:
+        report_month = str(report_period["report_month"])
+        start_date = str(report_period["start_date"])
+        end_date = str(report_period["end_date"])
+        if force or not _period_is_current(payload, report_month, start_date, end_date):
+            period_parameters = (report_month, start_date, end_date)
+
+    live_future = None
+    period_future = None
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        if live_needs_refresh:
+            live_future = executor.submit(_fetch_open_meteo, turbines)
+        if period_parameters:
+            period_future = executor.submit(_fetch_province_period, *period_parameters)
+
     live_error = None
-    if force or not live_is_current:
+    if live_future:
         try:
-            fresh = _fetch_open_meteo(turbines)
+            fresh = live_future.result()
             fresh["history_locations"] = _merge_live_history(cached, fresh)
             observed_times = [
                 timestamp
@@ -280,16 +315,12 @@ def collect_open_meteo(
             payload["stale"] = True
             payload["refresh_error"] = live_error
 
-    if report_period:
-        report_month = str(report_period["report_month"])
-        start_date = str(report_period["start_date"])
-        end_date = str(report_period["end_date"])
-        if force or not _period_is_current(payload, report_month, start_date, end_date):
-            try:
-                payload["province_period"] = _fetch_province_period(report_month, start_date, end_date)
-                payload.pop("province_refresh_error", None)
-            except Exception as error:
-                payload["province_refresh_error"] = str(error)
+    if period_future:
+        try:
+            payload["province_period"] = period_future.result()
+            payload.pop("province_refresh_error", None)
+        except Exception as error:
+            payload["province_refresh_error"] = str(error)
 
     if payload.get("locations") or payload.get("province_period"):
         _write_cache(payload)
@@ -308,7 +339,17 @@ def collect_open_meteo(
 
 
 def cached_open_meteo(turbines: list[dict]) -> dict:
-    cached = _read_cache()
+    cached = _read_cache() or {}
+    if os.getenv("VERCEL"):
+        period = current_month_period()
+        period_is_current = _period_is_current(
+            cached,
+            period["report_month"],
+            period["start_date"],
+            period["end_date"],
+        )
+        if (not _live_cache_is_current(cached, len(turbines)) or not period_is_current) and claim_refresh():
+            return collect_open_meteo(turbines, period)
     if cached:
         return cached
     return collect_open_meteo(turbines)
@@ -610,8 +651,7 @@ def _point_wind_window(latitude: float, longitude: float, today_key: str, day_pe
     }
     url = f"{OPEN_METEO_URL}?{urllib.parse.urlencode(params)}"
     request = urllib.request.Request(url, headers={"User-Agent": "ZETDC-WTMS/1.0"})
-    with urllib.request.urlopen(request, timeout=20) as response:
-        payload = json.loads(response.read().decode("utf-8"))
+    payload = read_https_json(request, 20, "api.open-meteo.com")
     hourly = payload.get("hourly", {})
     times = hourly.get("time", [])
     speeds = hourly.get("wind_speed_10m", [])

@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from threading import RLock
 
 from .day_period import VALID_DAY_PERIODS
 
 
-DEFAULT_STORE = Path(__file__).resolve().parents[1] / "data" / "system_preferences.json"
+DEFAULT_STORE = Path(
+    os.getenv(
+        "SYSTEM_PREFERENCES_PATH",
+        "/tmp/zetdc-wtms/system_preferences.json"
+        if os.getenv("VERCEL")
+        else str(Path(__file__).resolve().parents[1] / "data" / "system_preferences.json"),
+    )
+)
 VALID_WIND_MEASURES = {"mps", "knots", "mph", "kmh"}
 DEFAULT_PREFERENCES = {"wind_measure": "mps", "day_period": "full_day"}
 

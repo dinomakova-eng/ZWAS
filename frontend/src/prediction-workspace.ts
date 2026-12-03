@@ -104,7 +104,7 @@ const enhance = async () => {
   if (!auth.t || host.dataset.predictionLoading || host.dataset.predictionEnhanced) return;
   host.dataset.predictionLoading = 'true';
   try {
-    const headers = {Authorization: `Bearer ${auth.t}`};
+    const headers = {};
     const liveDataPromise = Promise.all([
       getApiData<ForecastResponse>('/predictions?days=180&source=live', auth.t).catch(() => null),
       getApiData<Asset[]>('/turbines?source=live', auth.t).catch(() => [] as Asset[]),
